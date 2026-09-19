@@ -4,6 +4,7 @@
  */
 
 #include "dp_tx_extn.h"
+#include "../debugfs.h"
 
 #ifndef CONFIG_IO_COHERENCY
 /**
@@ -234,7 +235,7 @@ EXPORT_SYMBOL(ath12k_dp_tx_hw_group_extn_init);
 /**
  * ath12k_dp_tx_assign_buffer_hot() - Assign a TX descriptor from the per-ring
  *                                    hot list (lock-free fast-TX path).
- * @dp_hw_grp: HW group owning the descriptor pools
+ * @dp:        device DP handle owning the HW group's descriptor pools
  * @ring_id:   TX ring / pool index (== smp_processor_id() on fast-TX path)
  *
  * Tries to pop a descriptor from the per-CPU hot list without any lock.
@@ -246,12 +247,15 @@ EXPORT_SYMBOL(ath12k_dp_tx_hw_group_extn_init);
  *         exhausted.
  */
 struct ath12k_tx_desc_info *
-ath12k_dp_tx_assign_buffer_hot(struct ath12k_dp_hw_group *dp_hw_grp, u8 ring_id)
+ath12k_dp_tx_assign_buffer_hot(struct ath12k_dp *dp, u8 ring_id)
 {
 	struct ath12k_tx_desc_info *desc;
 	struct list_head *hot_list;
+	struct ath12k_dp_hw_group *dp_hw_grp = dp->dp_hw_grp;
 	LIST_HEAD(batch);
 	int i;
+	u32 idx;
+	u32 txdesc_allocated;
 
 	ring_id %= ATH12K_HW_MAX_QUEUES;
 	hot_list = &dp_hw_grp->extn.tx_hot_desc_list[ring_id];
@@ -274,6 +278,20 @@ ath12k_dp_tx_assign_buffer_hot(struct ath12k_dp_hw_group *dp_hw_grp, u8 ring_id)
 
 		desc->in_use = true;
 		dp_hw_grp->tx_desc_used_cnt[ring_id]++;
+
+                if (unlikely(ath12k_ring_consumption_stats_enabled(dp))) {
+                        txdesc_allocated = dp_hw_grp->tx_desc_used_cnt[ring_id];
+
+                        if (txdesc_allocated > dp_hw_grp->num_max[ring_id])
+                                dp_hw_grp->num_max[ring_id] = txdesc_allocated;
+                        if (txdesc_allocated && txdesc_allocated <=
+				ATH12K_DP_HIST_MAX_SAMPLE_VALUE) {
+                                /*(0,1024] -> 0, (1025,2048] -> 1, ... */
+                                idx = (u32)((txdesc_allocated - 1) >>
+						ATH12K_DP_HIST_BIN_WIDTH_SHIFT);
+                                dp_hw_grp->tx_desc_hist[ring_id][idx]++;
+                        }
+                }
 
 		list_move_tail(&desc->list, &batch);
 	}

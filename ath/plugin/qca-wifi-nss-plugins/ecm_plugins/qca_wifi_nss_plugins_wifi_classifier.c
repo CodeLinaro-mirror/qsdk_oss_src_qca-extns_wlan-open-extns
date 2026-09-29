@@ -37,6 +37,15 @@ static inline uint32_t qca_wifi_nss_plugins_get_wifi_metadata(struct ecm_classif
 
 	wifi_metadata->wifi_mdata.out_ppe_ds_node_id = ath_dp_mdata.mlo_param.out_ppe_ds_node_id;
 
+	/*
+	 * If stream_param is valid, extract stream_id and pass it back to ECM
+	 * so it can be forwarded to PPE.
+	 */
+	if (ath_dp_mdata.stream_param.valid) {
+		wifi_metadata->wifi_mdata.out_stream_id = (uint16_t)ath_dp_mdata.stream_param.stream_id;
+		wifi_metadata->wifi_mdata.out_stream_id_valid = (uint8_t)ath_dp_mdata.stream_param.valid;
+	}
+
 	return skb_mark;
 }
 

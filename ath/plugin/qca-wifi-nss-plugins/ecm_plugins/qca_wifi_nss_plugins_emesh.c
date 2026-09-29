@@ -92,6 +92,27 @@ static inline uint32_t qca_wifi_nss_plugins_emesh_sawf_get_mark_data(struct ecm_
 
 	sawf_flow_info->out_wifi_arch_info = metadata.out_wifi_arch_info;
 
+	/*
+	 * Fetch msduq directly from md_param flags instead of decoding it
+	 * from the encoded metadata return value.
+	 * If msduq_valid is set, use sawf_param.msduq directly.
+	 * If stream_param is valid, extract stream_id and pass it to PPE.
+	 */
+	if (metadata.sawf_param.msduq_valid) {
+		qca_wifi_nss_plugins_info("Wi-Fi 8 msduq_valid: msduq=0x%x netdev=%s\n",
+				metadata.sawf_param.msduq,
+				metadata.sawf_param.netdev ? metadata.sawf_param.netdev->name : "null");
+		sawf_flow_info->out_msduq = metadata.sawf_param.msduq;
+	}
+
+	if (metadata.stream_param.valid) {
+		qca_wifi_nss_plugins_info("Wi-Fi 8 stream_param valid: stream_id=%u netdev=%s\n",
+				metadata.stream_param.stream_id,
+				metadata.sawf_param.netdev ? metadata.sawf_param.netdev->name : "null");
+		sawf_flow_info->out_stream_id = (uint16_t)metadata.stream_param.stream_id;
+		sawf_flow_info->out_stream_id_valid = (uint8_t)metadata.stream_param.valid;
+	}
+
 	return result;
 }
 

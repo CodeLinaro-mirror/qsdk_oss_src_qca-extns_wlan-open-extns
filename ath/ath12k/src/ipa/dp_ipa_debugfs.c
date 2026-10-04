@@ -8,6 +8,7 @@
 #include "dp_ipa.h"
 #include "../../wifi7/qcn_extns/ipa/dp_ipa.h"
 #include <linux/seq_file.h>
+#include <net/page_pool/helpers.h>
 
 /* Provide a readable alias for IPA WDI stats structure */
 typedef struct IpaHwStatsWDIInfoData_t ath12k_ipa_wdi_stats_t;
@@ -256,8 +257,60 @@ static const struct file_operations fops_wlan_ipa_stats = {
 	.owner = THIS_MODULE,
 };
 
+static ssize_t ath12k_debugfs_read_rx_page_pool_stats(struct file *file,
+						      char __user *user_buf,
+						      size_t count, loff_t *ppos)
+{
+	struct ath12k_base *ab = file->private_data;
+	struct ath12k_dp_ipa_rx_pool *rx_pool = ab->dp ? ab->dp->ipa_rx_pool : NULL;
+	char buf[256];
+	int len = 0;
+	s32 inflight = 0;
+	u32 alloc_ok = 0, alloc_fail = 0, frag_size = 0;
+
+	if (rx_pool) {
+		struct page_pool *pp = rx_pool->pool;
+
+		/* Same arithmetic as page_pool_inflight(), which is not exported */
+		inflight = (s32)(READ_ONCE(pp->pages_state_hold_cnt) -
+				 (u32)atomic_read(&pp->pages_state_release_cnt));
+		alloc_ok = READ_ONCE(rx_pool->alloc_ok);
+		alloc_fail = READ_ONCE(rx_pool->alloc_fail);
+		frag_size = rx_pool->frag_size;
+	}
+
+	len += scnprintf(buf + len, sizeof(buf) - len,
+			 "enabled    : %u\n", rx_pool ? 1 : 0);
+	len += scnprintf(buf + len, sizeof(buf) - len,
+			 "pool_size  : %u\n", ATH12K_DP_IPA_RX_PP_POOL_SIZE);
+	len += scnprintf(buf + len, sizeof(buf) - len,
+			 "frag_size  : %u\n", frag_size);
+	len += scnprintf(buf + len, sizeof(buf) - len,
+			 "buf_size   : %u\n", (u32)DP_RX_BUFFER_SIZE);
+	len += scnprintf(buf + len, sizeof(buf) - len,
+			 "per_page   : %lu\n",
+			 frag_size ? PAGE_SIZE / frag_size : 0);
+	len += scnprintf(buf + len, sizeof(buf) - len,
+			 "inflight   : %d\n", inflight);
+	len += scnprintf(buf + len, sizeof(buf) - len,
+			 "alloc_ok   : %u\n", alloc_ok);
+	len += scnprintf(buf + len, sizeof(buf) - len,
+			 "alloc_fail : %u\n", alloc_fail);
+
+	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
+}
+
+static const struct file_operations fops_rx_page_pool_stats = {
+	.read  = ath12k_debugfs_read_rx_page_pool_stats,
+	.open  = simple_open,
+	.owner = THIS_MODULE,
+	.llseek = default_llseek,
+};
+
 /* Create 'ipa_stats' under the per-PDEV debugfs directory.
  * This exposes IPA counters for the corresponding radio (pdev).
+ * 'rx_page_pool_stats' is per chip, so it is created once under the SoC
+ * directory.
  */
 void ath12k_debugfs_register_ipa_extn(struct ath12k *ar)
 {
@@ -267,6 +320,11 @@ void ath12k_debugfs_register_ipa_extn(struct ath12k *ar)
 	debugfs_create_file("ipa_stats", 0600,
 			    ar->debug.debugfs_pdev, ar,
 			    &fops_wlan_ipa_stats);
+
+	if (ab && ar->pdev_idx == 0)
+		debugfs_create_file("rx_page_pool_stats", 0400,
+				    ab->debugfs_soc, ab,
+				    &fops_rx_page_pool_stats);
 
 	if (!ab || !ab->ath12k_base_extn.ipa_ctx)
 		return;

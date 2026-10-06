@@ -952,10 +952,11 @@ struct ath12k_mgmt_wifi8_extn {
 };
 
 
-int ath12k_vs_action_has_ml_link_info_ie_extn(struct ath12k *ar,
+int ath12k_vs_action_has_ml_link_info_ie_extn(struct ath12k_base *ab,
 					      u8 catagory,
 					      const u8 *pos,
-					      const u8 *end);
+					      const u8 *end,
+					      bool *is_rcsa);
 
 bool ath12k_is_beacon_report_elem(u8 action_code, const u8 *buf, const u8 *end);
 
@@ -964,11 +965,12 @@ struct ath12k_radio_cfg_extn {
 };
 
 #ifndef CPTCFG_QCN_EXTN
-static inline void
-int ath12k_vs_action_has_ml_link_info_ie_extn(struct ath12k *ar,
+static inline
+int ath12k_vs_action_has_ml_link_info_ie_extn(struct ath12k_base *ab,
 					      u8 catagory,
 					      const u8 *pos,
-					      const u8 *end)
+					      const u8 *end,
+					      bool *is_rcsa)
 {
 	return 0;
 }

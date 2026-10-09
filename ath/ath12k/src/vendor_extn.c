@@ -197,7 +197,7 @@ static int ath12k_vendor_wait_for_regdom_update(struct ath12k_hw *ah)
 	return -ETIMEDOUT;
 }
 
-static void ath12k_vendor_sync_alpha2_cache(struct ath12k_hw *ah)
+void ath12k_vendor_sync_alpha2_cache(struct ath12k_hw *ah)
 {
 	const struct ieee80211_regdomain *regd;
 	struct ath12k *tmp_ar;
@@ -331,8 +331,6 @@ static int ath12k_vendor_set_country_alpha2(struct wiphy *wiphy,
 		ath12k_err(NULL,
 			   "Timed out waiting for regdom update for country %c%c: %d\n",
 			   alpha2[0], alpha2[1], ret);
-	else
-		ath12k_vendor_sync_alpha2_cache(ah);
 
 	return ret;
 }
@@ -388,8 +386,6 @@ static int ath12k_vendor_set_country_id(struct ath12k *ar, u32 country_id)
 		ath12k_err(NULL,
 			   "Timed out waiting for regdom update for country id %u: %d\n",
 			   country_id, ret);
-	else
-		ath12k_vendor_sync_alpha2_cache(ah);
 
 	if (!ret)
 		for_each_ar(ah, tmp_ar, i)

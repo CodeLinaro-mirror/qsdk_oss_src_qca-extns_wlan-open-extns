@@ -563,6 +563,7 @@ ath12k_wifi_mac_config_policy[QCA_WLAN_VENDOR_ATTR_MAC_CONFIG_MAX + 1] = {
 	[QCA_WLAN_VENDOR_ATTR_MAC_CONFIG_MBSSID_GRP_ID] = { .type = NLA_U8 },
 	[QCA_WLAN_VENDOR_ATTR_MAC_CONFIG_MBSSID_GRP_SIZE] = { .type = NLA_U8 },
 	[QCA_WLAN_VENDOR_ATTR_MAC_CONFIG_MBSSID_ENABLED] = { .type = NLA_FLAG },
+	[QCA_WLAN_VENDOR_ATTR_MAC_CONFIG_COHOSTED_BSS_IND_ENABLE] = { .type = NLA_FLAG },
 };
 
 const struct nla_policy
@@ -12427,7 +12428,8 @@ int ath12k_vendor_derive_link_bss_addr_extn(struct wiphy *wiphy,
 	u32 flags = 0;
 	enum nl80211_iftype iftype = NL80211_IFTYPE_UNSPECIFIED;
 	u8 pdev_bitmap;
-	bool byte0 = true, mbssid_enabled = false;
+	bool byte0 = true, mbssid_enabled = false, is_cohosted_mode_enabled = false;
+	unsigned int reply_len;
 	int ret;
 
 	ret = nla_parse(tb, QCA_WLAN_VENDOR_ATTR_MAC_CONFIG_MAX,
@@ -12491,6 +12493,12 @@ int ath12k_vendor_derive_link_bss_addr_extn(struct wiphy *wiphy,
 		return -EINVAL;
 
 	base_addr = wiphy->addresses[radio_idx].addr;
+	if (iftype == NL80211_IFTYPE_AP) {
+		pdev_bitmap = ath12k_cfg_get(ar->ab,
+				ATH12K_CFG_COHOSTED_BSS_IND_ENABLE);
+		is_cohosted_mode_enabled = pdev_bitmap & (1 << ar->pdev_idx);
+	}
+
 	if (iftype == NL80211_IFTYPE_AP && mbssid_enabled) {
 		if (!ar->supports_6ghz) {
 			ath12k_err(NULL,
@@ -12503,12 +12511,8 @@ int ath12k_vendor_derive_link_bss_addr_extn(struct wiphy *wiphy,
 		vif_id = ((16 + (mac_addr[5] & 0x0F)) - (base_addr[5] & 0x0F)) % 16;
 	} else {
 		/* Select byte index to encode VIF ID: 0 or 5 */
-		if (iftype == NL80211_IFTYPE_AP) {
-			pdev_bitmap = ath12k_cfg_get(ar->ab,
-					ATH12K_CFG_COHOSTED_BSS_IND_ENABLE);
-			if (pdev_bitmap & (1 << ar->pdev_idx))
-				byte0 = false;
-		}
+		if (is_cohosted_mode_enabled)
+			byte0 = false;
 
 		ath12k_compute_link_vif_mac(mac_addr,
 					    base_addr,
@@ -12542,11 +12546,19 @@ int ath12k_vendor_derive_link_bss_addr_extn(struct wiphy *wiphy,
 			   vif_id, mac_addr);
 	}
 
-	skb = cfg80211_vendor_cmd_alloc_reply_skb(wiphy, nla_total_size(ETH_ALEN));
+	reply_len = nla_total_size(ETH_ALEN);
+	if (is_cohosted_mode_enabled)
+		reply_len += nla_total_size(0);
+
+	skb = cfg80211_vendor_cmd_alloc_reply_skb(wiphy, reply_len);
 	if (!skb)
 		return -ENOMEM;
 
 	if (nla_put(skb, QCA_WLAN_VENDOR_ATTR_MAC_CONFIG_MAC_ADDR, ETH_ALEN, mac_addr))
+		goto nla_put_failure;
+
+	if (is_cohosted_mode_enabled &&
+	    nla_put_flag(skb, QCA_WLAN_VENDOR_ATTR_MAC_CONFIG_COHOSTED_BSS_IND_ENABLE))
 		goto nla_put_failure;
 
 	return cfg80211_vendor_cmd_reply(skb);

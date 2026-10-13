@@ -21,6 +21,7 @@
 //TODO: Enable below inclusion with IPA driver
 #include <linux/ipa.h>
 #include <linux/ipa_wdi3.h>
+#include <linux/kref.h>
 #include <linux/pci.h>
 #include <linux/vmalloc.h>
 
@@ -1214,8 +1215,12 @@ struct ath12k_ipa_config {
  * @is_db_ddr_mapped:      True when doorbell registers are DDR-mapped.
  * @ipa_first_tx_db_access: True before the first TX doorbell access after connect.
  * @arch_ops:              Pointer to generation-specific arch operations.
+ * @ref:                   Reference count, one per group device holding this context.
+ *                         Freed via ath12k_dp_ipa_release() when the last device
+ *                         drops its reference in ath12k_dp_ipa_detach().
  */
 struct ath12k_ipa {
+	struct kref ref;
 	struct ath12k_base *ab;
 	struct ath12k_ipa_dp_tx_rsc ipa_uc_tx_rsc;
 	struct ath12k_ipa_dp_rx_rsc ipa_uc_rx_rsc;

@@ -114,6 +114,9 @@ EXPORT_SYMBOL(dp_ipa_enable);
 
 int ath12k_dp_ipa_attach(struct ath12k_base *ab)
 {
+	if (IPA_CTX(ab))
+		return 0;
+
 	IPA_CTX(ab) = kzalloc(sizeof(struct ath12k_ipa), GFP_KERNEL);
 
 	if (!IPA_CTX(ab)) {
@@ -123,23 +126,41 @@ int ath12k_dp_ipa_attach(struct ath12k_base *ab)
 		ath12k_info(ab ,"IPA_CTX allocated for ab");
 		if (ath12k_dp_ipa_global_config_alloc()) {
 			ath12k_err(ab, "Global config allocation Failed !!");
+			kfree(IPA_CTX(ab));
+			IPA_CTX(ab) = NULL;
 			return -ENOMEM;
                 }
 		IPA_CTX(ab)->ab = ab;
+		kref_init(&IPA_CTX(ab)->ref);
 		return 0;
 	}
 }
 
+static void ath12k_dp_ipa_release(struct kref *ref)
+{
+	struct ath12k_ipa *ipa_ctx = container_of(ref, struct ath12k_ipa, ref);
+
+	kfree(ipa_ctx->debug_info);
+	kfree(ipa_ctx);
+}
+
 void ath12k_dp_ipa_detach(struct ath12k_base *ab)
 {
-	if (IPA_CTX(ab)) {
-		kfree(IPA_CTX(ab));
-		IPA_CTX(ab) = NULL;
-		ath12k_dp_ipa_config_free();
-	} else {
+	struct ath12k_ipa *ipa_ctx = IPA_CTX(ab);
+
+	if (!ipa_ctx) {
 		ath12k_err(ab, "Invalid Free called !!");
+		return;
 	}
+
+	/* Clear this device's pointer before dropping the reference.
+	 * kref_put() calls ath12k_dp_ipa_release() (kfree) only when the
+	 * last group member drops its reference, so any removal order is
+	 * safe and no memory is leaked. */
+	IPA_CTX(ab) = NULL;
+	kref_put(&ipa_ctx->ref, ath12k_dp_ipa_release);
 }
+EXPORT_SYMBOL(ath12k_dp_ipa_detach);
 
 /* DONE IPA attach/detach */
 
@@ -1731,6 +1752,7 @@ int ath12k_dp_ipa_plugin_register_ops_extn(struct ath12k_base *ab)
 	/* setting smmu domain */
 	if(ath12k_dp_ipa_smmu_mem_map_setup(ab, 1)) {
 		ath12k_err(ab, "IPA: Fail in setting smmu domain");
+		ath12k_dp_ipa_detach(ab);
 		return -EFAULT;
 	}
 	return 0;
@@ -1739,13 +1761,34 @@ EXPORT_SYMBOL(ath12k_dp_ipa_plugin_register_ops_extn);
 
 void ath12k_dp_ipa_plugin_deregister_ops_extn(struct ath12k_base *ab)
 {
-	if (dp_ipa_enable()) {
-		ath12k_info(ab, "De-register IPA_OFFLAD hdl:%d",ab->ath12k_base_extn.ipa_ctx->hdl);
+	struct ath12k_ipa *ipa_ctx = IPA_CTX(ab);
+	struct ath12k_dp_hw_group_ipa *ipa_global_ctx;
+
+	if (!ipa_ctx)
+		return;
+
+	ipa_global_ctx = NULL;
+	if (ab->dp && ab->dp->dp_hw_grp)
+		ipa_global_ctx = ab->dp->dp_hw_grp->extn.ipa;
+
+	if (ipa_global_ctx)
+		cancel_work_sync(&ipa_global_ctx->work);
+
+	if ((READ_ONCE(ipa_ctx->ab) == ab) && dp_ipa_enable()) {
+		g_ipa_is_ready = false;
+
+		ath12k_info(ab, "De-register IPA offload hdl:%u", ipa_ctx->hdl);
 		ath12k_dp_ipa_uc_ol_deinit(ab);
 		ath12k_dp_ipa_arch_op_srng_cleanup(ab);
+		ipa_ctx->arch_ops = NULL;
+		/* Mark the context as orphaned so that any path still holding
+		 * a reference (e.g. ath12k_ipa_wlan_evt) sees ab == NULL and
+		 * returns early instead of dereferencing a freed pointer.
+		 * WRITE_ONCE pairs with READ_ONCE in all concurrent readers. */
+		WRITE_ONCE(ipa_ctx->ab, NULL);
+		ath12k_dp_ipa_config_free();
 	}
-	g_ipa_is_ready = false;
-	IPA_CTX(ab)->arch_ops = NULL;
+
 	ath12k_dp_ipa_detach(ab);
 }
 EXPORT_SYMBOL(ath12k_dp_ipa_plugin_deregister_ops_extn);
@@ -2502,7 +2545,7 @@ int ath12k_ipa_wlan_evt(struct ath12k_ipa *ipa_ctx,
 {
 	struct ath12k_ipa_iface_context *iface_ctx = NULL;
 	struct ath12k_base *ab;
-	u16 sta_session_id = ipa_ctx->invalid_session_id;
+	u16 sta_session_id;
 	u16 session_id = vdev_id;
 	bool is_2g_iface = band == NL80211_BAND_2GHZ ? true : false;
 	bool is_tx1_used = false;
@@ -2512,13 +2555,14 @@ int ath12k_ipa_wlan_evt(struct ath12k_ipa *ipa_ctx,
 		return 0;
 
 	if (!ipa_ctx) {
-		ath12k_info(NULL, "IPA context is NULL\n");
+		ath12k_err(NULL, "IPA context is NULL\n");
 		return -EINVAL;
 	}
 
+	sta_session_id = ipa_ctx->invalid_session_id;
 	ab = ipa_ctx->ab;
 	if (!ab) {
-		ath12k_info(NULL, "ab is NULL\n");
+		ath12k_err(NULL, "ath12k IPA: context orphaned (ab == NULL)\n");
 		return -EINVAL;
 	}
 
@@ -2776,7 +2820,7 @@ int ath12k_wlan_ipa_send_msg(struct ath12k_ipa *ipa_ctx,
 	}
 	ab = ipa_ctx->ab;
 	if (!ab) {
-		ath12k_err(ab, "ab is NULL\n");
+		ath12k_err(NULL, "ath12k IPA: context orphaned (ab == NULL)\n");
 		return -EINVAL;
 	}
 
@@ -2823,7 +2867,7 @@ int ath12k_wlan_ipa_send_msg_ex(struct ath12k_ipa *ipa_ctx,
 	}
 	ab = ipa_ctx->ab;
 	if (!ab) {
-		ath12k_err(ab, "ab is NULL\n");
+		ath12k_err(NULL, "ath12k IPA: context orphaned (ab == NULL)\n");
 		return -EINVAL;
 	}
 

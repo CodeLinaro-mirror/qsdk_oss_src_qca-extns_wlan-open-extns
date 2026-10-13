@@ -792,11 +792,47 @@ ath12k_wifi8_dp_ipa_set_ipa_ctx_for_all_ab(struct ath12k_ipa *ipa_ctx)
 
 	for (i = 0; i < ag->num_devices; i++) {
 		ab = ag->ab[i];
-		if (!ab)
-			continue;
+		if (!ab || IPA_CTX(ab) == ipa_ctx)
+			continue;   /* already holds a reference (includes owner) */
+
+		if (IPA_CTX(ab)) {
+			/* On initial probe each device holds an independent bare
+			 * context (refcount 1, no arch_ops).  On recovery/re-init
+			 * multiple devices may share the same context with
+			 * arch_ops set — kfree would double-free if two devices
+			 * point to the same allocation.  Use detach so the
+			 * context is freed only when the last reference drops.
+			 */
+			ath12k_dp_ipa_detach(ab);
+		}
+
+		kref_get(&ipa_ctx->ref);
 		IPA_CTX(ab) = ipa_ctx;
 	}
 	return 0;
+}
+
+/* Undo the group-wide context assignment made by set_ipa_ctx_for_all_ab.
+ * Call before releasing the owner so that non-owner refcounts are dropped
+ * first and the context is freed only once the owner drops its reference. */
+static void
+ath12k_wifi8_dp_ipa_unset_group_ctx(struct ath12k_ipa *ipa_ctx,
+				    struct ath12k_base *owner_ab)
+{
+	struct ath12k_hw_group *ag = ath12k_core_get_ag();
+	struct ath12k_base *ab;
+	int i;
+
+	if (!ag)
+		return;
+
+	for (i = 0; i < ag->num_devices; i++) {
+		ab = ag->ab[i];
+		if (!ab || ab == owner_ab)
+			continue;
+		if (IPA_CTX(ab) == ipa_ctx)
+			ath12k_dp_ipa_detach(ab);
+	}
 }
 
 /* ieee80211_stop/wake_queues() are no-ops for ath12k: HAS_TX_QUEUE is set
@@ -1103,7 +1139,12 @@ static void ath12k_wifi8_dp_ipa_w2i(void *priv,
 	}
 	ipa_ctx->stats.rx_excep++;
 
-	cumac_ab = ipa_ctx->ab;
+	cumac_ab = READ_ONCE(ipa_ctx->ab);
+	if (!cumac_ab) {
+		/* Context orphaned after owner SoC removal — drop silently. */
+		dev_kfree_skb_any(skb);
+		return;
+	}
 	cumac_dp = ath12k_ab_to_dp(cumac_ab);
 	dp_hw_grp = cumac_dp->dp_hw_grp;
 
@@ -1325,16 +1366,13 @@ ath12k_wifi8_dp_ipa_init(struct ath12k_base *ab)
 	ret = ath12k_wifi8_dp_ipa_set_ipa_ctx_for_all_ab(ipa_ctx);
 	if (ret) {
 		ath12k_ipa_err(ab, "failed to set ipa_ctx for all ab");
-		kfree(ipa_ctx->debug_info);
-		ipa_ctx->debug_info = NULL;
-		return ret;
+		goto err_debug_info;
 	}
 
 	dp_wifi8->extn.ipa = kmalloc(sizeof(struct ath12k_dp_wifi8_ipa), GFP_KERNEL);
 	if (!dp_wifi8->extn.ipa) {
-		kfree(ipa_ctx->debug_info);
-		ipa_ctx->debug_info = NULL;
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_clear_group;
 	}
 
 	memset(dp_wifi8->extn.ipa, 0, sizeof(struct ath12k_dp_wifi8_ipa));
@@ -1343,10 +1381,28 @@ ath12k_wifi8_dp_ipa_init(struct ath12k_base *ab)
 	ret = ath12k_dp_ipa_register_is_ipa_ready(ab);
 	if (ret) {
 		ath12k_err(ab, "IPA: ipa init failed");
-		kfree(ipa_ctx->debug_info);
-		ipa_ctx->debug_info = NULL;
-		ath12k_dp_ipa_plugin_deregister_ops_extn(ab);
+		goto err_deregister;
 	}
 
+	return 0;
+
+err_deregister:
+	/* srng_setup() may have armed the tqm2sw6 timer/NAPI and allocated
+	 * IPA rings inside extn.ipa: tear them down before freeing it.
+	 */
+	ath12k_wifi8_dp_ipa_unset_group_ctx(ipa_ctx, ab);
+	kfree(ipa_ctx->debug_info);
+	ipa_ctx->debug_info = NULL;
+	ath12k_dp_ipa_plugin_deregister_ops_extn(ab);
+	kfree(dp_wifi8->extn.ipa);
+	dp_wifi8->extn.ipa = NULL;
+	return ret;
+
+err_clear_group:
+	ath12k_wifi8_dp_ipa_unset_group_ctx(ipa_ctx, ab);
+err_debug_info:
+	kfree(ipa_ctx->debug_info);
+	ipa_ctx->debug_info = NULL;
+	ath12k_dp_ipa_plugin_deregister_ops_extn(ab);
 	return ret;
 }

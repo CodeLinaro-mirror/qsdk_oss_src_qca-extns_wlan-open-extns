@@ -190,6 +190,9 @@ static void ath12k_wifi8_dp_ipa_ipa2wbm_srng_free(struct ath12k_base *ab)
 	struct ath12k_dp_wifi8_ipa *dp_wifi8_ipa = ath12k_wifi8_get_ipa_dp(dp_wifi8);
 	int i;
 
+	if (!dp_wifi8_ipa)
+		return;
+
 	for (i = 0; i < ATH12K_DP_WIFI8_IPA2WBM_MAX; i++)
 		ath12k_dp_srng_cleanup(ab, &dp_wifi8_ipa->ipa2wbm_ring[i]);
 
@@ -260,11 +263,24 @@ int ath12k_wifi8_dp_ipa_ipa2wbm_idle_buf_ring_init(struct ath12k_base *ab)
 {
 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
 	struct ath12k_dp_wifi8 *dp_wifi8 = ath12k_get_dp_wifi8(dp);
-	struct ath12k_dp_wifi8_ipa *dp_wifi8_ipa = ath12k_wifi8_get_ipa_dp(dp_wifi8);
+	struct ath12k_dp_wifi8_ipa *dp_wifi8_ipa;
 	struct hal_srng *srng = NULL;
 	size_t req_entries;
-	u32 ring_id = dp_wifi8_ipa->ipa2wbm_idle_buf_ring.ring_id;
+	u32 ring_id;
 	LIST_HEAD(used_list);
+
+	if (!dp_wifi8) {
+		ath12k_ipa_err(ab, "dp_wifi8 is NULL");
+		return -ENODEV;
+	}
+
+	dp_wifi8_ipa = ath12k_wifi8_get_ipa_dp(dp_wifi8);
+	if (!dp_wifi8_ipa) {
+		ath12k_ipa_err(ab, "dp_wifi8_ipa is NULL");
+		return -ENODEV;
+	}
+
+	ring_id = dp_wifi8_ipa->ipa2wbm_idle_buf_ring.ring_id;
 
 	if (ring_id >= HAL_SRNG_RING_ID_MAX) {
 		ath12k_ipa_err(ab, "Invalid IPA2WBM ring_id: %u", ring_id);
@@ -300,6 +316,9 @@ void ath12k_wifi8_dp_ipa_reo_srng_free(struct ath12k_base *ab)
 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
 	struct ath12k_dp_wifi8 *dp_wifi8 = ath12k_get_dp_wifi8(dp);
 	struct ath12k_dp_wifi8_ipa *dp_wifi8_ipa = ath12k_wifi8_get_ipa_dp(dp_wifi8);
+
+	if (!dp_wifi8_ipa)
+		return;
 
 	ath12k_dp_srng_cleanup(ab, &dp_wifi8_ipa->reo2sw5);
 }
@@ -401,7 +420,28 @@ int ath12k_wifi8_dp_ipa_rx_buf_smmu_map_unmap(struct ath12k_base *ab, bool creat
 		ath12k_ipa_err(ab, "IPA not ready during RX buf unmap, forcing cleanup");
 	}
 
+	if (!dp) {
+		if (create)
+			ath12k_ipa_err(ab, "dp is NULL");
+		else
+			ath12k_ipa_info(ab, "dp is NULL on unmap, skipping");
+		return create ? -ENODEV : 0;
+	}
+
 	spin_lock_bh(&dp->rx_desc_lock);
+
+	/* rxbaddr is checked inside the lock to avoid a race with dp_deinit.
+	 * On unmap this is a normal teardown path (rxbaddr freed first by
+	 * ath12k_wifi8_dp_umac_free); return 0.  On map a missing rxbaddr
+	 * is an error. */
+	if (!dp->rxbaddr) {
+		spin_unlock_bh(&dp->rx_desc_lock);
+		if (create)
+			return -ENODEV;
+		ath12k_ipa_info(ab, "ath12k IPA RX SMMU unmap: rxbaddr already freed, skipping\n");
+		return 0;
+	}
+
 	for (i = 0; i < ATH12K_NUM_RX_SPT_PAGES; i++) {
 		rx_desc = dp->rxbaddr[i];
 		if (!rx_desc)

@@ -206,6 +206,12 @@ int ieee802_11_parse_elems_vendor_qcn_extn(const u8 *pos, u8 elen,
 				elems->elems_extn.he_mcs_12_13_peer_cap_present
 					= true;
 				break;
+			case WLAN_OUI_QCN_ATTR_BOARD_ID:
+				if (pos[1] < WLAN_OUI_QCN_BOARD_ID_ATTRIB_LEN)
+					break;
+				elems->elems_extn.board_id =
+					get_unaligned_le16(pos + 2);
+				break;
 			default:
 				break;
 		}

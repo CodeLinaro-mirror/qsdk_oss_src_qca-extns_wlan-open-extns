@@ -1435,6 +1435,7 @@ void ath12k_apply_peer_cap_info_extn(struct ath12k_vif *ahvif,
 	u8 higher_vhtmcs_supp;
 	u32 he_cap_info_internal;
 	bool qcn_node;
+	u16 board_id;
 	u8 link_id;
 
 	if (!ahvif || !arsta)
@@ -1472,10 +1473,12 @@ void ath12k_apply_peer_cap_info_extn(struct ath12k_vif *ahvif,
 	higher_vhtmcs_supp = found_peer->higher_vhtmcs_supp;
 	he_cap_info_internal = found_peer->he_cap_info_internal;
 	qcn_node = found_peer->qcn_node;
+	board_id = found_peer->board_id;
 
 	arsta->arsta_extn.higher_vhtmcs_supp = higher_vhtmcs_supp;
 	arsta->arsta_extn.he_cap_info_internal = he_cap_info_internal;
 	arsta->arsta_extn.qcn_node = qcn_node;
+	arsta->arsta_extn.board_id = board_id;
 
 	rcu_read_lock();
 	links_map = ahsta->links_map;
@@ -1487,6 +1490,7 @@ void ath12k_apply_peer_cap_info_extn(struct ath12k_vif *ahvif,
 		link_arsta->arsta_extn.higher_vhtmcs_supp = higher_vhtmcs_supp;
 		link_arsta->arsta_extn.he_cap_info_internal = he_cap_info_internal;
 		link_arsta->arsta_extn.qcn_node = qcn_node;
+		link_arsta->arsta_extn.board_id = board_id;
 	}
 	rcu_read_unlock();
 

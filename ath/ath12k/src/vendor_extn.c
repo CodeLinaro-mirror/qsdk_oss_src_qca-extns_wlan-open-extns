@@ -21,6 +21,7 @@
 #include <linux/workqueue.h>
 #include "../core.h"
 #include "../peer.h"
+#include "../pci.h"
 #include "ath12k_cmn_extn.h"
 #include "vendor_extn.h"
 #include "../net/wireless/core.h"
@@ -15232,6 +15233,32 @@ int ath12k_vendor_set_wiphy_config_extn(struct wiphy *wiphy, struct nlattr **tb,
 	return 0;
 }
 
+/**
+ * ath12k_vendor_get_qcn_board_id - Return the PCI device ID for this radio.
+ * @ah:    ath12k_hw instance
+ * @value: output — 2-byte PCI device ID; 0 for non-PCI (AHB) devices
+ *
+ * Returns 0 on success.
+ */
+static int ath12k_vendor_get_qcn_board_id(struct ath12k_hw *ah, u64 *value)
+{
+	struct ath12k *ar;
+	struct ath12k_base *ab;
+
+	if (!ah->num_radio)
+		return -ENODEV;
+
+	ar = &ah->radio[0];
+	ab = ar->ab;
+
+	if (ab->hif.bus == ATH12K_BUS_PCI)
+		*value = (u64)ath12k_pci_priv(ab)->dev_id;
+	else
+		*value = 0;
+
+	return 0;
+}
+
 int ath12k_vendor_get_wifi_config_handler_extn(struct wiphy *wiphy,
 					       struct nlattr **tb,
 					       u64 *value)
@@ -15247,6 +15274,8 @@ int ath12k_vendor_get_wifi_config_handler_extn(struct wiphy *wiphy,
 	switch (generic_cmd) {
 	case QCA_NL80211_VENDOR_SUBCMD_HE_MCS_12_13_SUPP:
 		return ath12k_vendor_get_he_mcs_12_13_cap(ah, tb, value);
+	case QCA_NL80211_VENDOR_SUBCMD_QCN_BOARD_ID_SUPP:
+		return ath12k_vendor_get_qcn_board_id(ah, value);
 	default:
 		ath12k_dbg(NULL, ATH12K_DBG_CFG,
 			   "GET_WIFI_CONFIG: unsupported generic_cmd %u\n",

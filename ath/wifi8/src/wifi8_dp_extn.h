@@ -131,7 +131,6 @@ bool ath12k_wifi8_dp_tx_check_fast_path(struct sk_buff *skb, u32 info_flags,
 		memset(skb_cb, 0, sizeof(*skb_cb));
 		skb_cb->flags |= ATH12K_SKB_HW_80211_ENCAP;
 		if (ath12k_wifi8_dp_ipa_xmit(arvif->ar, skb, skb_cb,
-					      ahvif, NULL, arvif,
 					      false) == 0)
 			return true;
 		/* IPA not eligible or error — fall through to TCL */

@@ -988,6 +988,7 @@ void ath12k_dp_ipa_obj_cleanup(struct ath12k_ipa *ipa_ctx)
 	complete(&ipa_ctx->ipa_resource_comp);
 	/*TODO: check if memset is needed for ipa_resource_comp ? */
 
+	WRITE_ONCE(ipa_ctx->tx_ready, false);
 	if (ipa_ctx->offload_supported) {
 		WRITE_ONCE(ipa_ctx->handle_initialized, false);
 		synchronize_rcu();
@@ -1668,7 +1669,10 @@ void ath12k_dp_ipa_ready_cb(void *data)
 	}
 
 	ipa_priv->handle_initialized = true;
-	ath12k_err(ipa_priv->ab, "IPA instance added :%d",atomic_read(&g_instances_added));
+	WRITE_ONCE(ipa_priv->tx_ready,
+		   ipa_priv->handle_initialized && ipa_priv->offload_supported &&
+		   ipa_priv->offload_max_pkts);
+	ath12k_info(ipa_priv->ab, "IPA instance added :%d", atomic_read(&g_instances_added));
 out:
 	mutex_unlock(&ipa_priv->g_init_deinit_lock);
 	return;
@@ -1723,6 +1727,7 @@ int ath12k_dp_ipa_plugin_register_ops_extn(struct ath12k_base *ab)
 
 	mutex_init(&IPA_CTX(ab)->g_init_deinit_lock);
 	IPA_CTX(ab)->handle_initialized = false;
+	WRITE_ONCE(IPA_CTX(ab)->tx_ready, false);
 	/* setting smmu domain */
 	if(ath12k_dp_ipa_smmu_mem_map_setup(ab, 1)) {
 		ath12k_err(ab, "IPA: Fail in setting smmu domain");

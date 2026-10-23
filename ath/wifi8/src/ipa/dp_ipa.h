@@ -12,6 +12,7 @@
 #include "../../../qcn_extns/ipa/dp_ipa.h"
 
 #include <linux/ipa_wdi3.h>
+#include <linux/percpu.h>
 
 #define ath12k_wifi8_get_ipa_dp(__dp_wifi8) ((__dp_wifi8)->extn.ipa)
 
@@ -223,43 +224,66 @@ ath12k_ipa_cb_get_hw_link_id(const struct ipa_wdi6_rx_skb_cb *cb)
  */
 int ath12k_wifi8_dp_ipa_xmit(struct ath12k *ar, struct sk_buff *skb,
 			      const struct ath12k_skb_cb *skb_cb,
-			      struct ath12k_vif *ahvif,
-			      struct ath12k_sta *ahsta,
-			      struct ath12k_link_vif *arvif,
 			      bool is_mcast);
 
 void ath12k_wifi8_dp_ipa_debugfs_init(struct dentry *root,
 				      struct ath12k_ipa *ipa_ctx);
 
-/* TX stats counters (defined in dp_ipa.c, used in dp_ipa_debugfs.c) */
-extern atomic64_t ipa_tx_ipa_count;
-extern atomic64_t ipa_tx_sw_count;
-extern atomic64_t ipa_tx_qstop_count;
-extern atomic64_t ipa_tx_qwake_count;
-extern atomic64_t ipa_tx_pm_wake;
-extern atomic64_t ipa_tx_busy_count;
-extern atomic64_t ipa_tx_total_sw_count;
-extern atomic64_t ipa_tx_queue_count[];
-
-/* Per-reason not-eligible counters */
+/* Per-reason not-eligible enum */
 enum ipa_notelig_reason {
 	NOTELIG_UNKNOWN = 0,
-	NOTELIG_IPA_CTX_NULL,
-	NOTELIG_HANDLE_NOT_INIT,
-	NOTELIG_OFFLOAD_NOT_SUPPORTED,
 	NOTELIG_NO_HW_ENCAP,
 	NOTELIG_MCAST,
 	NOTELIG_EAPOL,
-	NOTELIG_4ADDR_WDS,
-	NOTELIG_NAWDS,
 	NOTELIG_RAW_MODE,
-	NOTELIG_P2P_GO,
-	NOTELIG_AP_VLAN,
 	NOTELIG_SAWF_SDWF,
 	NOTELIG_MAX,
 };
 
-extern atomic64_t ipa_tx_notelig_count[];
 extern const char * const ipa_notelig_reason_str[];
+
+/* Per-cpu TX stats — no cross-CPU atomics on the data path */
+struct ipa_tx_pcpu_stats {
+	u64 ipa_count;
+	u64 sw_count;
+	u64 total_sw_count;
+	u64 busy_count;
+	u64 qstop_count;
+	u64 qwake_count;
+	u64 pm_wake;
+	u64 queue_count[IEEE80211_NUM_ACS];
+	u64 notelig_count[NOTELIG_MAX];
+};
+
+DECLARE_PER_CPU(struct ipa_tx_pcpu_stats, ipa_tx_pcpu);
+
+/**
+ * ipa_tx_stats_aggregate - sum per-cpu TX stats into @agg.
+ *
+ * Called from debugfs show paths (not data-path hot).
+ */
+static inline void ipa_tx_stats_aggregate(struct ipa_tx_pcpu_stats *agg)
+{
+	int cpu;
+
+	memset(agg, 0, sizeof(*agg));
+	for_each_possible_cpu(cpu) {
+		const struct ipa_tx_pcpu_stats *p = per_cpu_ptr(&ipa_tx_pcpu, cpu);
+		int i;
+
+		agg->ipa_count      += p->ipa_count;
+		agg->sw_count       += p->sw_count;
+		agg->total_sw_count += p->total_sw_count;
+		agg->busy_count     += p->busy_count;
+		agg->qstop_count    += p->qstop_count;
+		agg->qwake_count    += p->qwake_count;
+		agg->pm_wake        += p->pm_wake;
+
+		for (i = 0; i < IEEE80211_NUM_ACS; i++)
+			agg->queue_count[i] += p->queue_count[i];
+		for (i = 0; i < NOTELIG_MAX; i++)
+			agg->notelig_count[i] += p->notelig_count[i];
+	}
+}
 
 #endif /* __ATH12K_WIFI8_EXTNS_DP_IPA_H__ */

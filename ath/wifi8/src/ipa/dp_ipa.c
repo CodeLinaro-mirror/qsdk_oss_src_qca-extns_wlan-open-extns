@@ -806,88 +806,97 @@ ath12k_wifi8_dp_ipa_set_ipa_ctx_for_all_ab(struct ath12k_ipa *ipa_ctx)
  * that real backpressure reaches the kernel qdisc and the TCP stack.
  */
 
-/* TX path counters exposed via /sys/kernel/debug/ath12k/ipa_tx_stats */
-atomic64_t ipa_tx_ipa_count   = ATOMIC64_INIT(0);
-atomic64_t ipa_tx_sw_count    = ATOMIC64_INIT(0);
-atomic64_t ipa_tx_qstop_count = ATOMIC64_INIT(0);
-atomic64_t ipa_tx_qwake_count = ATOMIC64_INIT(0);
-atomic64_t ipa_tx_pm_wake     = ATOMIC64_INIT(0);
-atomic64_t ipa_tx_busy_count  = ATOMIC64_INIT(0);
-atomic64_t ipa_tx_total_sw_count = ATOMIC64_INIT(0);
-atomic64_t ipa_tx_queue_count[IEEE80211_NUM_ACS];
-
-/* Per-reason not-eligible counters (indexed by enum ipa_notelig_reason) */
-atomic64_t ipa_tx_notelig_count[NOTELIG_MAX];
-EXPORT_SYMBOL(ipa_tx_notelig_count);
+/* Per-cpu TX stats — eliminates cross-CPU atomic cache-line bouncing */
+DEFINE_PER_CPU(struct ipa_tx_pcpu_stats, ipa_tx_pcpu);
+EXPORT_PER_CPU_SYMBOL(ipa_tx_pcpu);
 
 const char * const ipa_notelig_reason_str[NOTELIG_MAX] = {
-	[NOTELIG_UNKNOWN]              = "unknown",
-	[NOTELIG_IPA_CTX_NULL]         = "ipa_ctx NULL",
-	[NOTELIG_HANDLE_NOT_INIT]      = "handle_initialized=false",
-	[NOTELIG_OFFLOAD_NOT_SUPPORTED] = "offload_supported=false",
-	[NOTELIG_NO_HW_ENCAP]          = "no HW_80211_ENCAP",
-	[NOTELIG_MCAST]                = "mcast",
-	[NOTELIG_EAPOL]                = "EAPOL",
-	[NOTELIG_4ADDR_WDS]            = "4addr WDS",
-	[NOTELIG_NAWDS]                = "NAWDS",
-	[NOTELIG_RAW_MODE]             = "raw mode",
-	[NOTELIG_P2P_GO]               = "P2P-GO",
-	[NOTELIG_AP_VLAN]              = "AP_VLAN",
-	[NOTELIG_SAWF_SDWF]            = "SAWF/SDWF mark",
+	[NOTELIG_UNKNOWN]    = "unknown",
+	[NOTELIG_NO_HW_ENCAP] = "no HW_80211_ENCAP",
+	[NOTELIG_MCAST]      = "mcast",
+	[NOTELIG_EAPOL]      = "EAPOL",
+	[NOTELIG_RAW_MODE]   = "raw mode",
+	[NOTELIG_SAWF_SDWF]  = "SAWF/SDWF mark",
 };
-EXPORT_SYMBOL(ipa_notelig_reason_str);
-
-static void ath12k_wifi8_ipa_vif_netdev_stop(void *data, u8 *mac,
-					     struct ieee80211_vif *vif)
+/**
+ * ath12k_wifi8_ipa_iface_ctx_stop - stop TX on every IPA-registered netdev.
+ *
+ * mac80211's ieee80211_iterate_active_interfaces_atomic unconditionally skips
+ * NL80211_IFTYPE_AP_VLAN, so p0m0.stax (WDS client) would never be stopped
+ * via that iterator.  Walk iface_context[] directly instead — it holds every
+ * netdev that has completed IPA registration (AP and AP_VLAN alike), which is
+ * exactly the set contributing to IPA backpressure.
+ */
+static void ath12k_wifi8_ipa_iface_ctx_stop(struct ath12k_ipa *ipa_ctx)
 {
-	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
+	struct ath12k_ipa_iface_context *ctx;
+	struct net_device *ndev;
+	int i;
 
-	if (wdev && wdev->netdev)
-		netif_tx_stop_all_queues(wdev->netdev);
+	if (!ipa_ctx->iface_context)
+		return;
+
+	rcu_read_lock();
+	for (i = 0; i < ipa_ctx->max_iface; i++) {
+		ctx = &ipa_ctx->iface_context[i];
+
+		spin_lock_bh(&ctx->interface_lock);
+		if (ctx->session_id != ipa_ctx->invalid_session_id &&
+		    ctx->net_dev.ifindex) {
+			ndev = dev_get_by_index_rcu(&init_net, ctx->net_dev.ifindex);
+			if (ndev)
+				netif_tx_stop_all_queues(ndev);
+		}
+		spin_unlock_bh(&ctx->interface_lock);
+	}
+	rcu_read_unlock();
 }
 
-static void ath12k_wifi8_ipa_vif_netdev_wake(void *data, u8 *mac,
-					     struct ieee80211_vif *vif)
+/**
+ * ath12k_wifi8_ipa_iface_ctx_wake - wake TX on every IPA-registered netdev.
+ */
+static void ath12k_wifi8_ipa_iface_ctx_wake(struct ath12k_ipa *ipa_ctx)
 {
-	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
+	struct ath12k_ipa_iface_context *ctx;
+	struct net_device *ndev;
+	int i;
 
-	if (wdev && wdev->netdev)
-		netif_tx_wake_all_queues(wdev->netdev);
+	if (!ipa_ctx->iface_context)
+		return;
+
+	rcu_read_lock();
+	for (i = 0; i < ipa_ctx->max_iface; i++) {
+		ctx = &ipa_ctx->iface_context[i];
+
+		spin_lock_bh(&ctx->interface_lock);
+		if (ctx->session_id != ipa_ctx->invalid_session_id &&
+		    ctx->net_dev.ifindex) {
+			ndev = dev_get_by_index_rcu(&init_net, ctx->net_dev.ifindex);
+			if (ndev)
+				netif_tx_wake_all_queues(ndev);
+		}
+		spin_unlock_bh(&ctx->interface_lock);
+	}
+	rcu_read_unlock();
 }
 
 static void ath12k_wifi8_dp_ipa_tx_complete(struct ath12k_ipa *ipa_ctx,
 					    struct sk_buff *skb)
 {
-	static atomic_t dbg_complete_total = ATOMIC_INIT(0);
-	struct ath12k_hw_group *ag = ath12k_ab_to_ag(ipa_ctx->ab);
-	int i;
-
-	atomic_inc(&dbg_complete_total);
 	atomic_dec(&ipa_ctx->tx_outstanding);
 
 	/*
 	 * Wake queues only when:
 	 *   1. they were explicitly stopped (queues_stopped == 1), AND
 	 *   2. outstanding has drained to the low watermark (max/2)
-	 * This avoids calling ieee80211_iterate_active_interfaces_atomic on
-	 * every completion — the common case when queues are running fine.
+	 * iface_ctx_wake covers all IPA-registered netdevs (AP + AP_VLAN).
 	 */
-	if (ipa_ctx->offload_max_pkts &&
-	    atomic_read(&ipa_ctx->queues_stopped) &&
-	    atomic_read(&ipa_ctx->tx_outstanding) <=
-			(int)(ipa_ctx->offload_max_pkts / 2) &&
-	    atomic_cmpxchg(&ipa_ctx->queues_stopped, 1, 0)) {
-		atomic64_inc(&ipa_tx_qwake_count);
-		for (i = 0; i < ag->num_hw; i++) {
-			struct ath12k_hw *ah = ath12k_ag_to_ah(ag, i);
-
-			if (ah && ah->hw)
-				ieee80211_iterate_active_interfaces_atomic(
-					ah->hw,
-					IEEE80211_IFACE_ITER_NORMAL,
-					ath12k_wifi8_ipa_vif_netdev_wake,
-					NULL);
-		}
+	if (unlikely(atomic_read(&ipa_ctx->queues_stopped) &&
+		     atomic_read(&ipa_ctx->tx_outstanding) <=
+				(int)(ipa_ctx->offload_max_pkts / 2) &&
+		     atomic_cmpxchg(&ipa_ctx->queues_stopped, 1, 0))) {
+		this_cpu_inc(ipa_tx_pcpu.qwake_count);
+		ath12k_wifi8_ipa_iface_ctx_wake(ipa_ctx);
 	}
 
 	dev_kfree_skb_any(skb);
@@ -907,111 +916,65 @@ static int ath12k_wifi8_dp_ipa_sw_fallback(struct sk_buff *skb)
 }
 
 int ath12k_wifi8_dp_ipa_xmit(struct ath12k *ar, struct sk_buff *skb,
-			      const struct ath12k_skb_cb *skb_cb,
-			      struct ath12k_vif *ahvif,
-			      struct ath12k_sta *ahsta,
-			      struct ath12k_link_vif *arvif,
-			      bool is_mcast)
+			     const struct ath12k_skb_cb *skb_cb,
+			     bool is_mcast)
 {
 	struct ath12k_ipa *ipa_ctx;
 	enum ipa_notelig_reason notelig_reason = NOTELIG_UNKNOWN;
 	u16 qmap;
 	int ret;
 
-	rcu_read_lock();
+	ipa_ctx = IPA_CTX(ar->ab);
+	if (unlikely(!ipa_ctx || !READ_ONCE(ipa_ctx->tx_ready)))
+		return -EINVAL;
 
 	qmap = skb_get_queue_mapping(skb);
-	if (qmap < IEEE80211_NUM_ACS)
-		atomic64_inc(&ipa_tx_queue_count[qmap]);
-
-	ipa_ctx = IPA_CTX(ar->ab);
-	if (!ipa_ctx) {
-		notelig_reason = NOTELIG_IPA_CTX_NULL;
-		goto not_eligible;
-	}
-	if (!READ_ONCE(ipa_ctx->handle_initialized)) {
-		notelig_reason = NOTELIG_HANDLE_NOT_INIT;
-		goto not_eligible;
-	}
-	if (!ipa_ctx->offload_supported) {
-		notelig_reason = NOTELIG_OFFLOAD_NOT_SUPPORTED;
-		goto not_eligible;
-	}
+	if (likely(qmap < IEEE80211_NUM_ACS))
+		this_cpu_inc(ipa_tx_pcpu.queue_count[qmap]);
 
 	/* ---- Per-packet eligibility ---- */
 
 	/* Only Ethernet-encap (HW 802.11 encap) — IPA parses Ethernet frames */
-	if (!(skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP)) {
+	if (unlikely(!(skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP))) {
 		notelig_reason = NOTELIG_NO_HW_ENCAP;
 		goto not_eligible;
 	}
 
 	/* Unicast only — multicast needs per-link copy and GSN for MLO */
-	if (is_mcast) {
+	if (unlikely(is_mcast)) {
 		notelig_reason = NOTELIG_MCAST;
 		goto not_eligible;
 	}
 
 	/* EAPOL must reach firmware for key negotiation */
-	if (skb->protocol == cpu_to_be16(ETH_P_PAE)) {
+	if (unlikely(skb->protocol == cpu_to_be16(ETH_P_PAE))) {
 		notelig_reason = NOTELIG_EAPOL;
 		goto not_eligible;
 	}
 
-	/* 4-addr WDS needs per-peer AST index override in TCL metadata */
-	if (ahsta && ahsta->use_4addr_set) {
-		notelig_reason = NOTELIG_4ADDR_WDS;
-		goto not_eligible;
-	}
-
-	/* NAWDS requires SW multicast-to-unicast conversion */
-	if (arvif->nawds_support) {
-		notelig_reason = NOTELIG_NAWDS;
-		goto not_eligible;
-	}
-
 	/* Raw mode: verbatim 802.11 frames; IPA expects Ethernet */
-	if (test_bit(ATH12K_GROUP_FLAG_RAW_MODE, &ar->ab->ag->flags)) {
+	if (unlikely(test_bit(ATH12K_GROUP_FLAG_RAW_MODE, &ar->ab->ag->flags))) {
 		notelig_reason = NOTELIG_RAW_MODE;
 		goto not_eligible;
 	}
 
-	/* SW-crypto (native 802.11 pre-encrypted by mac80211): hw_key is NULL
-	 * so ATH12K_SKB_HW_80211_ENCAP would not be set — already blocked above.
-	 * ATH12K_SKB_CIPHER_SET on HW-encap frames means hw_key IS present and
-	 * HW will encrypt after TCL; IPA can deliver these frames safely.
-	 * Do NOT check ATH12K_SKB_CIPHER_SET here — it blocks all WPA2/WPA3 data.
-	 */
-
-	/* AP_VLAN (WDS client) and P2P-GO (NOA IE injection) */
-	if (ahvif->vdev_type == WMI_VDEV_TYPE_AP && ahvif->vif->p2p) {
-		notelig_reason = NOTELIG_P2P_GO;
-		goto not_eligible;
-	}
-	if (ahvif->vif->type == NL80211_IFTYPE_AP_VLAN) {
-		notelig_reason = NOTELIG_AP_VLAN;
-		goto not_eligible;
-	}
-
 	/* SAWF/SDWF QoS-tagged frames need TCL per-TID queue steering */
-	if (skb->mark & (SDWF_VALID_MASK | QOS_TAG_MASK)) {
+	if (unlikely(skb->mark & (SDWF_VALID_MASK | QOS_TAG_MASK))) {
 		notelig_reason = NOTELIG_SAWF_SDWF;
 		goto not_eligible;
 	}
 
-	if (ipa_ctx->offload_max_pkts) {
+	/* tx_ready guarantees offload_max_pkts > 0 */
+	{
 		int hi = (int)ipa_ctx->offload_max_pkts;
 		int cur = atomic_inc_return(&ipa_ctx->tx_outstanding);
 
-		if (cur > hi) {
+		if (unlikely(cur > hi)) {
 			atomic_dec(&ipa_ctx->tx_outstanding);
-			rcu_read_unlock();
-			atomic64_inc(&ipa_tx_qstop_count);
+			this_cpu_inc(ipa_tx_pcpu.qstop_count);
 			atomic_set(&ipa_ctx->queues_stopped, 1);
-			ieee80211_iterate_active_interfaces_atomic(
-				ar->ah->hw, IEEE80211_IFACE_ITER_NORMAL,
-				ath12k_wifi8_ipa_vif_netdev_stop, NULL);
-			atomic64_inc(&ipa_tx_total_sw_count);
+			ath12k_wifi8_ipa_iface_ctx_stop(ipa_ctx);
+			this_cpu_inc(ipa_tx_pcpu.total_sw_count);
 			dev_kfree_skb_any(skb);
 			return 0;
 		}
@@ -1019,38 +982,33 @@ int ath12k_wifi8_dp_ipa_xmit(struct ath12k *ar, struct sk_buff *skb,
 
 	/* ---- Hand skb to IPA ---- */
 	ret = ipa_wdi_offload_tx_dp_per_inst(ipa_ctx->hdl, skb);
-	rcu_read_unlock();
 
 	if (likely(!ret)) {
-		atomic64_inc(&ipa_tx_ipa_count);
+		this_cpu_inc(ipa_tx_pcpu.ipa_count);
 		return 0;
 	}
 
 	/* Submission failed — undo counter increment */
-	if (ipa_ctx->offload_max_pkts)
-		atomic_dec(&ipa_ctx->tx_outstanding);
+	atomic_dec(&ipa_ctx->tx_outstanding);
 
 	if (ret == -EAGAIN || ret == -ENOSPC) {
-		atomic64_inc(&ipa_tx_busy_count);
+		this_cpu_inc(ipa_tx_pcpu.busy_count);
 		atomic_set(&ipa_ctx->queues_stopped, 1);
-		ieee80211_iterate_active_interfaces_atomic(
-			ar->ah->hw, IEEE80211_IFACE_ITER_NORMAL,
-			ath12k_wifi8_ipa_vif_netdev_stop, NULL);
-		atomic64_inc(&ipa_tx_total_sw_count);
+		ath12k_wifi8_ipa_iface_ctx_stop(ipa_ctx);
+		this_cpu_inc(ipa_tx_pcpu.total_sw_count);
 		dev_kfree_skb_any(skb);
 		return 0;
 	}
 
-	atomic64_inc(&ipa_tx_total_sw_count);
+	this_cpu_inc(ipa_tx_pcpu.total_sw_count);
 	if (ath12k_wifi8_dp_ipa_sw_fallback(skb))
 		goto drop;
 	return ret;
 
 not_eligible:
-	rcu_read_unlock();
-	atomic64_inc(&ipa_tx_notelig_count[notelig_reason]);
-	atomic64_inc(&ipa_tx_sw_count);
-	atomic64_inc(&ipa_tx_total_sw_count);
+	this_cpu_inc(ipa_tx_pcpu.notelig_count[notelig_reason]);
+	this_cpu_inc(ipa_tx_pcpu.sw_count);
+	this_cpu_inc(ipa_tx_pcpu.total_sw_count);
 	if (ath12k_wifi8_dp_ipa_sw_fallback(skb))
 		goto drop;
 	return -EINVAL;
@@ -1115,22 +1073,10 @@ static void ath12k_wifi8_dp_ipa_w2i(void *priv,
 		}
 
 		if (!skb) {
-			struct ath12k_hw_group *ag = ath12k_ab_to_ag(ipa_ctx->ab);
-			int i;
-
 			if (!atomic_cmpxchg(&ipa_ctx->queues_stopped, 1, 0))
 				return;
-			atomic64_inc(&ipa_tx_pm_wake);
-			for (i = 0; i < ag->num_hw; i++) {
-				struct ath12k_hw *ah = ath12k_ag_to_ah(ag, i);
-
-				if (ah && ah->hw)
-					ieee80211_iterate_active_interfaces_atomic(
-						ah->hw,
-						IEEE80211_IFACE_ITER_NORMAL,
-						ath12k_wifi8_ipa_vif_netdev_wake,
-						NULL);
-			}
+			this_cpu_inc(ipa_tx_pcpu.pm_wake);
+			ath12k_wifi8_ipa_iface_ctx_wake(ipa_ctx);
 			return;
 		}
 

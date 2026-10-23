@@ -1263,6 +1263,7 @@ struct ath12k_ipa {
 	bool is_smmu_enabled;
 	u8 instance_id;
 	bool handle_initialized;
+	bool tx_ready; /* true when handle_initialized && offload_supported && offload_max_pkts */
 	ipa_wdi_hdl_t hdl;
 	/* IPA offload TX capabilities reported by ipa_wdi_init_per_inst().
 	 * offload_supported: true when IPA HW supports ULSO/segmentation offload

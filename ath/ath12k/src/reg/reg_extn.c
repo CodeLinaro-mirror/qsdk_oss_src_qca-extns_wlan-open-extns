@@ -9,16 +9,16 @@
 #include <net/cfg80211.h>
 #include <net/mac80211.h>
 #include <net/netlink.h>
-#include "../core.h"
-#include "../debug.h"
-#include "../debugfs.h"
-#include "../reg.h"
-#include "../vendor.h"
-#include "../wmi.h"
-#include "../mac.h"
-#include "../net/mac80211/ieee80211_i.h"
+#include "../../core.h"
+#include "../../debug.h"
+#include "../../debugfs.h"
+#include "../../reg.h"
+#include "../../vendor.h"
+#include "../../wmi.h"
+#include "../../mac.h"
+#include "../../net/mac80211/ieee80211_i.h"
 #include "reg_extn.h"
-#include "vendor_extn.h"
+#include "../vendor_extn.h"
 
 int ath12k_reg_chan_list_cc_ext_parse_extn(struct ath12k_base *ab,
 					   const void *next_tlv,

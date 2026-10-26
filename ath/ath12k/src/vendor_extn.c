@@ -36,7 +36,7 @@
 #include "dcs_extn.h"
 #include "cbs_extn.h"
 #include "rropinfo.h"
-#include "reg_extn.h"
+#include "reg/reg_extn.h"
 #include "dp_mon_extn.h"
 #include "extap_extn.h"
 #include "../dp_mon.h"

@@ -723,8 +723,11 @@ ath12k_vendor_dcs_config_policy[QCA_WLAN_VENDOR_ATTR_DCS_MAX + 1] = {
 	[QCA_WLAN_VENDOR_ATTR_DCS_COCHANNEL_INTERFERENCE_THRESHOLD] = {.type = NLA_U8},
 	[QCA_WLAN_VENDOR_ATTR_DCS_MAX_CU] = {.type = NLA_U8},
 	[QCA_WLAN_VENDOR_ATTR_DCS_INTERFERENCE_BITMAP] = {.type = NLA_U32},
-	[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_ON_OBSS_CU] = {.type = NLA_U8},
-	[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_OFF_OBSS_CU] = {.type = NLA_U8},
+	[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_IDLE_CU_THRESHOLD] = {.type = NLA_U8},
+	[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_ON_OBSS_CU_IDLE_BELOW] = {.type = NLA_U8},
+	[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_OFF_OBSS_CU_IDLE_BELOW] = {.type = NLA_U8},
+	[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_ON_OBSS_CU_IDLE_ABOVE] = {.type = NLA_U8},
+	[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_OFF_OBSS_CU_IDLE_ABOVE] = {.type = NLA_U8},
 };
 
 const struct nla_policy
@@ -16526,17 +16529,36 @@ int ath12k_vendor_dcs_config_handler(struct wiphy *wihpy,
 
 	if (dcs_enable & ATH12K_DCS_NPCA_AUTO) {
 		npca_cfg = &ar->ar_extn.npca_intf;
-		if (tb[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_ON_OBSS_CU])
-			npca_cfg->en_threshold =
-				nla_get_u8(tb[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_ON_OBSS_CU]);
-		if (tb[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_OFF_OBSS_CU])
-			npca_cfg->dis_threshold =
-				nla_get_u8(tb[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_OFF_OBSS_CU]);
+		if (tb[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_IDLE_CU_THRESHOLD])
+			npca_cfg->npca_cfg.idle_cu_threshold =
+				nla_get_u8(tb[
+					QCA_WLAN_VENDOR_ATTR_DCS_NPCA_IDLE_CU_THRESHOLD]);
+		if (tb[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_ON_OBSS_CU_IDLE_BELOW])
+			npca_cfg->npca_cfg.npca_on_obss_cu_idle_below =
+				nla_get_u8(tb[
+					QCA_WLAN_VENDOR_ATTR_DCS_NPCA_ON_OBSS_CU_IDLE_BELOW]);
+		if (tb[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_OFF_OBSS_CU_IDLE_BELOW])
+			npca_cfg->npca_cfg.npca_off_obss_cu_idle_below =
+				nla_get_u8(tb[
+					QCA_WLAN_VENDOR_ATTR_DCS_NPCA_OFF_OBSS_CU_IDLE_BELOW]);
+		if (tb[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_ON_OBSS_CU_IDLE_ABOVE])
+			npca_cfg->npca_cfg.npca_on_obss_cu_idle_above =
+				nla_get_u8(tb[
+					QCA_WLAN_VENDOR_ATTR_DCS_NPCA_ON_OBSS_CU_IDLE_ABOVE]);
+		if (tb[QCA_WLAN_VENDOR_ATTR_DCS_NPCA_OFF_OBSS_CU_IDLE_ABOVE])
+			npca_cfg->npca_cfg.npca_off_obss_cu_idle_above =
+				nla_get_u8(tb[
+					QCA_WLAN_VENDOR_ATTR_DCS_NPCA_OFF_OBSS_CU_IDLE_ABOVE]);
 		ath12k_dbg(ar->ab, ATH12K_DBG_WMI,
 			   "DCS NPCA: enable request pdev=%u link_id=%d "
-			   "bitmap=0x%04x en_thr=%u dis_thr=%u\n",
+			   "bitmap=0x%04x idle_thr=%u "
+			   "on_below=%u off_below=%u on_above=%u off_above=%u\n",
 			   ar->pdev->pdev_id, link_id, dcs_enable,
-			   npca_cfg->en_threshold, npca_cfg->dis_threshold);
+			   npca_cfg->npca_cfg.idle_cu_threshold,
+			   npca_cfg->npca_cfg.npca_on_obss_cu_idle_below,
+			   npca_cfg->npca_cfg.npca_off_obss_cu_idle_below,
+			   npca_cfg->npca_cfg.npca_on_obss_cu_idle_above,
+			   npca_cfg->npca_cfg.npca_off_obss_cu_idle_above);
 	}
 
 	ath12k_mac_set_intf_detect(ar, dcs_enable);

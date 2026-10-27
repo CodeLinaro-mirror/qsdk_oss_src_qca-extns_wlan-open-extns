@@ -471,6 +471,36 @@ static inline u8 dcs_get_user_max_cu(struct ath12k *ar) {
 	return cfg->user_max_cu;
 }
 
+static inline u8 dcs_get_npca_idle_cu_threshold(struct ath12k *ar)
+{
+	struct dcs_npca_user_cfg *cfg = &ar->ar_extn.npca_intf.npca_cfg;
+	return cfg->idle_cu_threshold;
+}
+
+static inline u8 dcs_get_npca_on_obss_cu_idle_below(struct ath12k *ar)
+{
+	struct dcs_npca_user_cfg *cfg = &ar->ar_extn.npca_intf.npca_cfg;
+	return cfg->npca_on_obss_cu_idle_below;
+}
+
+static inline u8 dcs_get_npca_off_obss_cu_idle_below(struct ath12k *ar)
+{
+	struct dcs_npca_user_cfg *cfg = &ar->ar_extn.npca_intf.npca_cfg;
+	return cfg->npca_off_obss_cu_idle_below;
+}
+
+static inline u8 dcs_get_npca_on_obss_cu_idle_above(struct ath12k *ar)
+{
+	struct dcs_npca_user_cfg *cfg = &ar->ar_extn.npca_intf.npca_cfg;
+	return cfg->npca_on_obss_cu_idle_above;
+}
+
+static inline u8 dcs_get_npca_off_obss_cu_idle_above(struct ath12k *ar)
+{
+	struct dcs_npca_user_cfg *cfg = &ar->ar_extn.npca_intf.npca_cfg;
+	return cfg->npca_off_obss_cu_idle_above;
+}
+
 /*
  * Cache previous/current WLAN interference stats.
  */
@@ -534,8 +564,10 @@ static u32 ath12k_dcs_npca_client_count(struct ath12k *ar,
  * ath12k_dcs_npca_intf_monitor - Monitor P20 OBSS CU and signal
  * hostapd to enable/disable NPCA after 5 consecutive threshold crossings.
  *
- * enable : reg_unused_cu > coch_intr_threshold + 20 for 5 secs
- * disable: reg_unused_cu < 20% for 5 secs
+ * enable : cu > en_threshold for 5 consecutive samples; en_threshold is
+ *          selected from the NPCA idle-below/idle-above enable thresholds.
+ * disable: cu < dis_threshold for 5 consecutive samples; dis_threshold is
+ *          selected from the NPCA idle-below/idle-above disable thresholds.
  */
 static void ath12k_dcs_npca_intf_monitor(struct ath12k *ar,
 					  struct ath12k_link_vif *arvif,
@@ -559,8 +591,10 @@ static void ath12k_dcs_npca_intf_monitor(struct ath12k *ar,
 
 	cu = (u8)min_t(u32, metrics->reg_unused_cu, 100);
 	idle_cu = 100 - metrics->reg_total_cu;
-	en_threshold = idle_cu < 10 ? 25: 40;
-	dis_threshold = idle_cu < 10 ? 10 : 20;
+	en_threshold = idle_cu < dcs_get_npca_idle_cu_threshold(ar) ?
+		dcs_get_npca_on_obss_cu_idle_below(ar) : dcs_get_npca_on_obss_cu_idle_above(ar) ;
+	dis_threshold = idle_cu < dcs_get_npca_idle_cu_threshold(ar) ?
+		dcs_get_npca_off_obss_cu_idle_below(ar) : dcs_get_npca_off_obss_cu_idle_above(ar);
 	link_conf = rcu_dereference(arvif->ahvif->vif->link_conf[
 					 arvif->link_id]);
 	npca_enabled = link_conf &&

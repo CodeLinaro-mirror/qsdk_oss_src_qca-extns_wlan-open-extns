@@ -202,7 +202,7 @@ static void
 ath12k_reg_free_hw_blocklist_afc_and_reg_info(struct ath12k_base *ab, int pdev_idx)
 {
 	struct ath12k_reg_info **reg_info = ab->ath12k_base_extn.hw_bl_reg_info;
-	struct ath12k_afc_info **afc_info = ab->ath12k_base_extn.hw_bl_afc_info;
+	struct ath12k_afc_info **afc_info = ab->afc_frag_info;
 
 	if (reg_info[pdev_idx]) {
 		ath12k_reg_info_free_extn(reg_info[pdev_idx]);
@@ -655,6 +655,15 @@ void ath12k_wmi_pull_hw_blocklist_update_extn(struct ath12k_base *ab,
 			    ath12k_wmi_hw_blocklist_tlv_parse_extn, upd);
 }
 
+bool ath12k_wmi_skb_has_hwbl_extn(struct ath12k_base *ab, struct sk_buff *skb)
+{
+	struct ath12k_hw_blocklist_update upd = {};
+
+	ath12k_wmi_pull_hw_blocklist_update_extn(ab, skb, &upd);
+	kfree(upd.chans);
+	return upd.valid;
+}
+
 int ath12k_wmi_pull_reg_hw_blocklist_extn(
 		struct ath12k_base *ab, struct sk_buff *skb,
 		struct ath12k_reg_info_extn *reg_info_extn)
@@ -710,7 +719,7 @@ ath12k_wmi_handle_afc_hwbl_no_data_extn(struct ath12k_base *ab,
 	u8 phy_id = afc_info->phy_id;
 
 	if (phy_id < ab->num_radios) {
-		struct ath12k_afc_info **hw_bl_afc_info = ab->ath12k_base_extn.hw_bl_afc_info;
+		struct ath12k_afc_info **hw_bl_afc_info = ab->afc_frag_info;
 
 		spin_lock_bh(&ab->base_lock);
 		__ath12k_reg_hw_blocklist_free_for_mode_extn(ab, phy_id, WMI_REG_STD_POWER_AP);
@@ -732,23 +741,38 @@ ath12k_wmi_handle_afc_hwbl_more_frags_extn(struct ath12k_base *ab, u8 phy_id,
 					   struct ath12k_afc_info *afc_info)
 {
 	struct ath12k_afc_info *cached;
+	bool free_current = false;
 
 	if (!is_first)
 		goto free_afc;
 
 
 	spin_lock_bh(&ab->base_lock);
-	cached = ab->ath12k_base_extn.hw_bl_afc_info[phy_id];
+	cached = ab->afc_frag_info[phy_id];
 	if (!cached) {
 		/* GFP_ATOMIC is safe under spinlock — no need to release */
 		cached = kzalloc(sizeof(*cached), GFP_ATOMIC);
 		if (!cached)
 			goto unlock_and_free;
-		ab->ath12k_base_extn.hw_bl_afc_info[phy_id] = cached;
+
+		/*
+		 * Transfer ownership of the AFC payload to the per-pdev
+		 * staging object. The current event wrapper must not free the
+		 * payload when this handler returns.
+		 */
+		*cached = *afc_info;
+		afc_info->afc_reg_info = NULL;
+		ab->afc_frag_info[phy_id] = cached;
+	} else if (cached != afc_info) {
+		/*
+		 * The staged AFC payload belongs to the AFC sequence. The
+		 * current event is only a temporary HWBL fragment wrapper.
+		 */
+		free_current = true;
 	}
-	ath12k_free_afc_power_event_info(cached);
-	*cached = *afc_info;
 	spin_unlock_bh(&ab->base_lock);
+	if (free_current)
+		ath12k_free_afc_power_event_info(afc_info);
 	return true;
 
 unlock_and_free:
@@ -766,11 +790,21 @@ ath12k_wmi_handle_afc_hwbl_final_frag_extn(struct ath12k *ar, u8 phy_id,
 	struct ath12k_afc_info *process_info;
 	int ret;
 
+	/*
+	 * A complete HWBL update must use the final-fragment path so it
+	 * can transfer AFC ownership safely. Do not free afc_frag_info here.
+	 */
 	spin_lock_bh(&ab->base_lock);
-	process_info = ab->ath12k_base_extn.hw_bl_afc_info[phy_id];
-	ab->ath12k_base_extn.hw_bl_afc_info[phy_id] = NULL;
+	process_info = ab->afc_frag_info[phy_id];
+	ab->afc_frag_info[phy_id] = NULL;
+	/*
+	 * The staged AFC object may be the same object passed by the AFC
+	 * core. Free only a separate temporary event payload; if both
+	 * pointers are identical, keep the object alive for AFC processing.
+	 */
 	spin_unlock_bh(&ab->base_lock);
-	ath12k_free_afc_power_event_info(afc_info);
+	if (process_info != afc_info)
+		ath12k_free_afc_power_event_info(afc_info);
 
 	if (!process_info || !process_info->afc_reg_info) {
 		ath12k_warn(ab,
@@ -815,6 +849,7 @@ bool ath12k_wmi_handle_afc_power_info_hwbl_extn(
 		struct ath12k_afc_info *afc_info)
 {
 	struct ath12k_hw_blocklist_update upd = {};
+	bool has_afc_staged;
 	struct ath12k *ar;
 	u8 phy_id;
 	int ret;
@@ -852,20 +887,18 @@ bool ath12k_wmi_handle_afc_power_info_hwbl_extn(
 								  upd.is_first,
 								  afc_info);
 
-	if (upd.is_first) {
-		struct ath12k_afc_info **hw_bl_afc_info = ab->ath12k_base_extn.hw_bl_afc_info;
+	spin_lock_bh(&ab->base_lock);
+	has_afc_staged = ab->afc_frag_info[phy_id] != NULL;
+	spin_unlock_bh(&ab->base_lock);
 
-		spin_lock_bh(&ab->base_lock);
-		if (hw_bl_afc_info[phy_id]) {
-			ath12k_free_afc_power_event_info(hw_bl_afc_info[phy_id]);
-			kfree(hw_bl_afc_info[phy_id]);
-			hw_bl_afc_info[phy_id] = NULL;
-		}
-		spin_unlock_bh(&ab->base_lock);
-		return false;
+	if (has_afc_staged) {
+		/* The final handler detaches and processes the staged AFC payload. */
+		return ath12k_wmi_handle_afc_hwbl_final_frag_extn(
+			ar, phy_id, afc_info);
 	}
 
-	return ath12k_wmi_handle_afc_hwbl_final_frag_extn(ar, phy_id, afc_info);
+	/* No AFC payload is staged; let the normal AFC path continue. */
+	return false;
 
 free_and_return:
 	ath12k_free_afc_power_event_info(afc_info);
@@ -895,7 +928,7 @@ bool ath12k_wmi_handle_afc_continuation_hwbl_extn(struct ath12k_base *ab,
 		return false;
 
 	spin_lock_bh(&ab->base_lock);
-	mid_sequence = ab->ath12k_base_extn.hw_bl_afc_info[phy_id] != NULL;
+	mid_sequence = ab->afc_frag_info[phy_id] != NULL;
 	spin_unlock_bh(&ab->base_lock);
 
 	if (!mid_sequence)

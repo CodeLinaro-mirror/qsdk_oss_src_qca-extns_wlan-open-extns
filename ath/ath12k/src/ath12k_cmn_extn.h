@@ -1419,6 +1419,12 @@ ath12k_wmi_handle_afc_continuation_hwbl_extn(
 	return false;
 }
 
+static inline bool ath12k_wmi_skb_has_hwbl_extn(struct ath12k_base *ab,
+						struct sk_buff *skb)
+{
+	return false;
+}
+
 static inline bool
 ath12k_wmi_handle_reg_chan_list_hwbl_extn(struct ath12k_base *ab,
 					  struct ath12k_reg_info **reg_info)
@@ -1511,8 +1517,6 @@ struct ath12k_base_extn {
 	struct ath12k_hw_blocklist_state *hw_blocklist[MAX_RADIOS];
 	/* hw_bl_reg_info: Cached reg_info for multi-fragment HWBL reg events */
 	struct ath12k_reg_info *hw_bl_reg_info[MAX_RADIOS];
-	/* hw_bl_afc_info: Cached afc_info for multi-fragment HWBL AFC events */
-	struct ath12k_afc_info *hw_bl_afc_info[MAX_RADIOS];
 #ifdef CPTCFG_EXT_IPA_OFFLOAD
 	struct ath12k_ipa *ipa_ctx;
 	/* This is to hold the rx_buffers allocated initially in RXDMA for IPA
@@ -1989,6 +1993,16 @@ bool ath12k_wmi_handle_afc_power_info_hwbl_extn(struct ath12k_base *ab,
 bool ath12k_wmi_handle_afc_continuation_hwbl_extn(struct ath12k_base *ab,
 						  struct sk_buff *skb,
 						  struct ath12k_afc_info *afc_info);
+
+/**
+ * ath12k_wmi_skb_has_hwbl_extn - Peek whether a WMI event SKB contains HW blocklist TLVs
+ * @ab: ath12k base
+ * @skb: WMI event SKB
+ *
+ * Returns true if the SKB contains a valid WMI_TAG_HW_BLACKLIST_CHAN_FIXED_PARAM TLV.
+ * Does not consume or modify the SKB.
+ */
+bool ath12k_wmi_skb_has_hwbl_extn(struct ath12k_base *ab, struct sk_buff *skb);
 
 /**
  * ath12k_debugfs_register_hw_blocklist_extn - Register HW blocklist debugfs entries

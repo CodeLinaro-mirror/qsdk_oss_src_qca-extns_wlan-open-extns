@@ -1127,6 +1127,7 @@ int ath12k_vendor_get_ipa_debug_info(struct wiphy *wiphy,
 int ath12k_vendor_wnm_tim_bcast_extn(struct wiphy *wiphy,
 				      struct wireless_dev *wdev,
 				      const void *data, int data_len);
+void ath12k_vendor_sync_alpha2_cache(struct ath12k_hw *ah);
 
 enum ath12k_wnm_oper {
 	ATH12K_WNM_SLEEP_ENTER_CONFIRM    = 0,

@@ -242,12 +242,66 @@ static struct ath12k *ath12k_ranging_get_any_ar(struct ath12k_base *ab)
 	return ar;
 }
 
+/**
+ * ath12k_ranging_get_ar_by_pdev_id() - find the ar for @pdev_id on @ab
+ * @ab: ath12k device the event arrived on
+ * @pdev_id: FW pdev id carried in the inner wmi_rtt_oem_rsp_head TLV
+ *
+ * Walks ab->pdevs[] directly rather than ab->pdevs_active[]: pdevs_active[]
+ * is only populated once ath12k_mac_op_start() (.start()) has run for that
+ * radio -- a gate this event doesn't need, since the pdev object exists
+ * from early probe (ath12k_mac_hw_allocate()). This avoids spuriously
+ * dropping the response ("invalid ar for LOWI OEM data event") on a radio
+ * whose link hasn't been started yet, e.g. in a multi-chip MLO bundle
+ * where per-chip readiness can be staggered.
+ *
+ * On DBS targets (single_pdev_only) the FW aggregates both bands under
+ * pdev index 0, so routing by pdev_id is a no-op there -- the first
+ * allocated pdev is returned to preserve the historical behaviour.
+ *
+ * Return: the ar for @pdev_id on @ab, or NULL if none matches.
+ */
+static struct ath12k *ath12k_ranging_get_ar_by_pdev_id(struct ath12k_base *ab,
+						       u32 pdev_id)
+{
+	struct ath12k_pdev *pdev;
+	struct ath12k *ar = NULL;
+	int i;
+
+	spin_lock_bh(&ab->base_lock);
+
+	if (ab->hw_params->single_pdev_only) {
+		for (i = 0; i < ab->num_radios; i++) {
+			pdev = &ab->pdevs[i];
+			if (pdev->ar) {
+				ar = pdev->ar;
+				break;
+			}
+		}
+		goto out;
+	}
+
+	for (i = 0; i < ab->num_radios; i++) {
+		pdev = &ab->pdevs[i];
+		if (pdev->ar && pdev->pdev_id == pdev_id) {
+			ar = pdev->ar;
+			break;
+		}
+	}
+
+out:
+	spin_unlock_bh(&ab->base_lock);
+	return ar;
+}
+
 void ath12k_wmi_lowi_oem_response_event_extn(struct ath12k_base *ab,
 					     struct sk_buff *skb)
 {
+	const struct ath12k_wmi_rtt_oem_rsp_head *rsp_head;
 	struct ath12k_wmi_lowi_oem_resp resp = {0};
 	struct ieee80211_hw *hw;
 	struct ath12k *ar;
+	u32 pdev_id, tag;
 	u8 *data;
 	u32 len;
 	int ret;
@@ -274,11 +328,42 @@ void ath12k_wmi_lowi_oem_response_event_extn(struct ath12k_base *ab,
 		return;
 	}
 
-	ar = ath12k_ranging_get_any_ar(ab);
-	if (!ar) {
-		ath12k_warn(ab, "invalid ar for LOWI OEM data event\n");
+	/* The first ARRAY_BYTE TLV begins with the inner FW wmi_rtt_oem_rsp_head
+	 * TLV, which carries the pdev_id this response is scoped to. Parse it
+	 * so multi-pdev ab's (e.g. multi-radio chips) route the vendor event to
+	 * the correct ar instead of blindly picking pdevs[0].
+	 */
+	if (resp.len1 < sizeof(*rsp_head)) {
+		ath12k_warn(ab, "LOWI OEM response too short for rsp_head: %u < %zu\n",
+			    resp.len1, sizeof(*rsp_head));
 		return;
 	}
+
+	rsp_head = (const struct ath12k_wmi_rtt_oem_rsp_head *)resp.data1;
+	tag = ATH12K_LOWI_TLV_GET_TAG(__le32_to_cpu(rsp_head->tlv_header));
+	if (tag != ATH12K_LOWI_TLV_TAG_OEM_RSP_HEAD) {
+		ath12k_warn(ab, "LOWI OEM response unexpected inner TLV tag %u (want %u)\n",
+			    tag, ATH12K_LOWI_TLV_TAG_OEM_RSP_HEAD);
+		return;
+	}
+
+	pdev_id = __le32_to_cpu(rsp_head->pdev_id);
+	ath12k_info(ab,
+		    "[pdev_id] OEM response: FW blob pdev_id=%u sub_type=0x%x\n",
+		    pdev_id, __le32_to_cpu(rsp_head->sub_type));
+
+	if(pdev_id)
+		ar = ath12k_ranging_get_ar_by_pdev_id(ab, pdev_id);
+	else
+		ar = ath12k_ranging_get_any_ar(ab);
+	if (!ar) {
+		ath12k_warn(ab, "invalid ar for LOWI OEM data event pdev_id %u\n",
+			    pdev_id);
+		return;
+	}
+	ath12k_info(ab,
+		    "[pdev_id] OEM response: pdev_id=%u -> radio_idx=%u ar->pdev->pdev_id=%u\n",
+		    pdev_id, ar->radio_idx, ar->pdev->pdev_id);
 	hw = ar->ah->hw;
 
 	len = resp.len1 + resp.len2;
@@ -326,6 +411,11 @@ int ath12k_wmi_send_lowi_oem_data_extn(struct ath12k *ar, u32 pdev_id,
 	u32 max_msg_len;
 	int len, ret;
 
+	if (ar)
+		ath12k_info(ar->ab,
+			    "[pdev_id] WMI OEM send: radio_idx=%u ar->pdev->pdev_id=%u "
+			    "param pdev_id=%u data_len=%u\n",
+			    ar->radio_idx, ar->pdev->pdev_id, pdev_id, data_len);
 	if (!ar || (data_len && !data)) {
 		ath12k_err(ar ? ar->ab : NULL,
 			   "LOWI trace: invalid WMI OEM data args ar %pK data_len %u data %pK\n",
@@ -362,7 +452,36 @@ int ath12k_wmi_send_lowi_oem_data_extn(struct ath12k *ar, u32 pdev_id,
 	if (data_len)
 		memcpy(tlv->value, data, data_len);
 
-	ath12k_dbg(ar->ab, ATH12K_DBG_RTT, "LOWI trace: sending WMI_OEM_REQ_CMDID pdev %u data_len %u aligned_len %zu total_len %d max_msg_len %u\n",
+	/* lowi_tlv.c hardcodes pdev_id=1 in wmi_rtt_oem_req_head for all
+	 * requests (both lowi_tlv_encode_cap_req and
+	 * lowi_tlv_encode_ranging_req).  The FW RTT engine validates this
+	 * field against the pdev it is running on and returns
+	 * CMD_HEADER_ERROR if they do not match.
+	 *
+	 * Patch pdev_id in the WMI skb copy (not the original NL buffer)
+	 * to ar->pdev->pdev_id so the FW always receives the correct value.
+	 * This single fix covers both CAP and ranging requests.
+	 *
+	 * wmi_rtt_oem_req_head layout (4 x u32):
+	 *   [0] tlv_header
+	 *   [1] sub_type
+	 *   [2] req_id
+	 *   [3] pdev_id  <- patch here (byte offset 12)
+	 */
+	if (data_len >= 4 * sizeof(u32)) {
+		__le32 *blob = (__le32 *)tlv->value;
+		u32 blob_pdev_id = le32_to_cpu(blob[3]);
+		u32 actual_pdev_id = ar->pdev->pdev_id;
+
+		if (blob_pdev_id != actual_pdev_id) {
+			ath12k_info(ar->ab,
+				    "LOWI: patching OEM blob pdev_id %u -> %u (radio_idx=%u)\n",
+				    blob_pdev_id, actual_pdev_id, ar->radio_idx);
+			blob[3] = cpu_to_le32(actual_pdev_id);
+		}
+	}
+
+	ath12k_info(NULL, "LOWI trace: sending WMI_OEM_REQ_CMDID pdev %u data_len %u aligned_len %zu total_len %d max_msg_len %u\n",
 		   pdev_id, data_len, aligned_len, len, max_msg_len);
 
 	ret = ath12k_wmi_cmd_send(ar->wmi, skb, WMI_OEM_REQ_CMDID);
@@ -627,7 +746,8 @@ static int ath12k_vendor_send_lowi_channel_info_rsp_extn(struct ieee80211_hw *hw
 
 			entry->chan_id = cpu_to_le32(
 				ieee80211_frequency_to_channel(channel->center_freq));
-			entry->reserved0 = cpu_to_le32(ATH12K_LOWI_RESERVED0_SET_RADIO_IDX(ar->radio_idx));
+			entry->reserved0 = cpu_to_le32(
+				ATH12K_LOWI_RESERVED0_SET_RADIO_IDX(ar->radio_idx));
 			entry->channel_info.mhz =
 				cpu_to_le32(channel->center_freq);
 			entry->channel_info.band_center_freq1 =

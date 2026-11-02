@@ -80,14 +80,14 @@ int ath12k_wlan_ipa_perf_set_perf_level(struct ath12k_ipa *ipa_ctx,
 	if (ipa_ctx->curr_cons_bw != next_bw) {
 		printk("Requesting IPA perf curr: %d, next: %d",
 			  ipa_ctx->curr_cons_bw, next_bw);
-		ret = ath12k_dp_ipa_perf_set_perf_level(IPA_CLIENT_WLAN1_CONS,
+		ret = ath12k_dp_ipa_perf_set_perf_level(IPA_CLIENT_WLAN2_CONS,
 							next_bw, ipa_ctx->hdl);
 		if (ret) {
 			printk("RM CONS set perf profile failed: %d", ret);
 			return -EFAULT;
 		}
 		ipa_ctx->stats.cons_perf_req++;
-		ret = ath12k_dp_ipa_perf_set_perf_level(IPA_CLIENT_WLAN1_PROD,
+		ret = ath12k_dp_ipa_perf_set_perf_level(IPA_CLIENT_WLAN2_PROD,
 							next_bw, ipa_ctx->hdl);
 		if (ret) {
 			printk("RM PROD set perf profile failed: %d", ret);
@@ -131,16 +131,9 @@ int ath12k_dp_ipa_perf_update_perf_level(struct ath12k_ipa *ipa_ctx, int client)
 	if (!ab)
 		return -EFAULT;
 
-	/* TODO: Need to handle the case for split phy radio */
-	band = NL80211_BAND_2GHZ;
-	if (ath12k_dp_ipa_perf_get_radio_freq(band, ab->fw_pdev[0].supported_bands)) {
-		return ath12k_dp_ipa_perf_set_perf_level(client,
-							 ATH12K_IPA_MAX_BANDWIDTH_2G,
-							 ipa_ctx->hdl);
-	} else {
-		return ath12k_dp_ipa_perf_set_perf_level(client, ATH12K_IPA_MAX_BANDWIDTH,
-						    ipa_ctx->hdl);
-	}
+	/* Handling is only needed for CUMAC , cap it to MAX*/
+	return ath12k_dp_ipa_perf_set_perf_level(client, ATH12K_IPA_MAX_BANDWIDTH,
+						 ipa_ctx->hdl);
 }
 
 int ath12k_dp_ipa_perf_init_perf_level(struct ath12k_ipa *ipa_ctx)
@@ -154,13 +147,13 @@ int ath12k_dp_ipa_perf_init_perf_level(struct ath12k_ipa *ipa_ctx)
 	printk("IPA clk scaling disabled. Set perf level to maximum %d",
 		  ATH12K_IPA_MAX_BANDWIDTH);
 
-	ret = ath12k_dp_ipa_perf_update_perf_level(ipa_ctx, IPA_CLIENT_WLAN1_CONS);
+	ret = ath12k_dp_ipa_perf_update_perf_level(ipa_ctx, IPA_CLIENT_WLAN2_CONS);
 	if (ret) {
 		printk("CONS set perf profile failed: %d", ret);
 		return -EFAULT;
 	}
 
-	ret = ath12k_dp_ipa_perf_update_perf_level(ipa_ctx, IPA_CLIENT_WLAN1_PROD);
+	ret = ath12k_dp_ipa_perf_update_perf_level(ipa_ctx, IPA_CLIENT_WLAN2_PROD);
 	if (ret) {
 		printk("PROD set perf profile failed: %d", ret);
 		return -EFAULT;

@@ -571,6 +571,8 @@ int ath12k_dp_ipa_enable_pipes(struct ath12k_ipa *ipa_ctx)
 	}
 	/* seeting up REO mapping */
 	ath12k_dp_ipa_setup_ix_reg(ipa_ctx->ab);
+	ath12k_core_pci_link_speed(ipa_ctx->ab, ATH12K_IPA_LINK_SPEED,
+				   ATH12K_IPA_LINK_WIDTH);
 
 	/* LOG: PIPES ENABLED */
 	if (ipa_ctx->debug_info) {

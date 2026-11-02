@@ -117,6 +117,7 @@ struct ipa_header {
 #define DP_IPA_PDEV_ID_2G	1
 
 bool ath12k_dp_ipa_is_two_tx_pipes_enabled_extn(struct ath12k_base *ab);
+int ath12k_dp_ipa_select_ring_mask(struct ath12k_base *ab);
 int ath12k_ipa_plugin_register_ops(struct ath12k_base *ab);
 void ath12k_ipa_plugin_deregister_ops(struct ath12k_base *ab);
 

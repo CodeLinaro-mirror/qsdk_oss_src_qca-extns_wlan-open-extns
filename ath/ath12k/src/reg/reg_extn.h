@@ -6,8 +6,8 @@
 #ifndef REG_EXTN_H
 #define REG_EXTN_H
 
-#include "ath12k_cmn_extn.h"
-#include "../wmi.h"
+#include "../ath12k_cmn_extn.h"
+#include "../../wmi.h"
 
 /**
  * enum ath12k_hw_blocklist_cmd - HW blocklist command types from FW

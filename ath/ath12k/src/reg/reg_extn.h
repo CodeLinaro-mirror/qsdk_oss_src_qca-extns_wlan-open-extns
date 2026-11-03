@@ -162,4 +162,35 @@ enum reg_unii_band {
 	REG_UNII_BAND_2A = 0x1,
 };
 
+/**
+ * ath12k_reg_hw_blocklist_bw_to_mhz_extn() - Convert WMI channel width enum
+ *					      to bandwidth in MHz
+ * @max_bw: WMI_HOST_CHAN_WIDTH_* enum value
+ *
+ * Return: bandwidth in MHz, or 0 if @max_bw is not a recognised WMI
+ *	   channel-width code.
+ */
+u16 ath12k_reg_hw_blocklist_bw_to_mhz_extn(u8 max_bw);
+
+/**
+ * ath12k_reg_is_hw_blocklisted_channel_extn() - Check whether a channel is
+ *						 blocked by the HW blocklist
+ * @ab: ath12k base structure
+ * @phy_id: pdev index
+ * @freq: primary channel frequency in MHz
+ * @center_freq: channel center frequency in MHz
+ * @bw: channel bandwidth in MHz
+ * @pwr_mode: AP power mode (@wmi_reg_6g_ap_type) to check against
+ * @puncture_pattern: puncture pattern bitmap for the channel (0 if not punctured)
+ *
+ * Looks up the per-pdev HW blocklist state for @pwr_mode and reports whether
+ * the given channel/puncture combination is blocked.
+ *
+ * Return: %true if the channel is blocked for @pwr_mode; %false otherwise.
+ */
+bool ath12k_reg_is_hw_blocklisted_channel_extn(struct ath12k_base *ab, u8 phy_id,
+					       u16 freq, u16 center_freq, u16 bw,
+					       enum wmi_reg_6g_ap_type pwr_mode,
+					       u16 puncture_pattern);
+
 #endif /* REG_EXTN_H */

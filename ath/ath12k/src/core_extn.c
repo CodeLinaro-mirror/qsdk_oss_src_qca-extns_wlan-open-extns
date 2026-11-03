@@ -17,6 +17,9 @@
 #include <linux/uuid.h>
 #include <linux/time.h>
 #include <linux/of.h>
+#ifdef CONFIG_MSM_BOOT_TIME_MARKER
+#include <soc/qcom/boot_stats.h>
+#endif
 #include <crypto/aead.h>
 #include <crypto/aes.h>
 #include "../core.h"
@@ -2642,3 +2645,19 @@ void ath12k_hal_dma_free_coherent(struct device *dev, size_t size,
 #endif
 }
 EXPORT_SYMBOL(ath12k_hal_dma_free_coherent);
+
+void ath12k_boot_kpi_extn(const char *fmt, ...)
+{
+#ifdef CONFIG_MSM_BOOT_TIME_MARKER
+	char kpi_buf[64];
+	va_list args;
+
+	va_start(args, fmt);
+	vscnprintf(kpi_buf, sizeof(kpi_buf), fmt, args);
+	va_end(args);
+
+	pr_info("%s\n", kpi_buf);
+	place_marker(kpi_buf);
+#endif
+}
+EXPORT_SYMBOL(ath12k_boot_kpi_extn);

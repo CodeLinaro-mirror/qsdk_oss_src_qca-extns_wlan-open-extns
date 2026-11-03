@@ -765,12 +765,17 @@ void ieee80211_free_mesh_vap_caps(struct ieee80211_bss_conf *link_conf)
 	mesh_conf = &link_conf->bss_conf_extn->mesh_bss_caps;
 
 	kfree(mesh_conf->ht_cap);
+	mesh_conf->ht_cap = NULL;
 	kfree(mesh_conf->vht_cap);
+	mesh_conf->vht_cap = NULL;
 	kfree(mesh_conf->he_cap);
+	mesh_conf->he_cap = NULL;
 	kfree(mesh_conf->eht_cap);
+	mesh_conf->eht_cap = NULL;
 	if (mesh_conf->rsn_conf) {
 		kfree(mesh_conf->rsn_conf->rsn_ie);
 		kfree(mesh_conf->rsn_conf);
+		mesh_conf->rsn_conf = NULL;
 	}
 }
 

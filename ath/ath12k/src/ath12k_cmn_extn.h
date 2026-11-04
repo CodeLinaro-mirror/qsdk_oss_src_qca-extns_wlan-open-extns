@@ -1475,6 +1475,10 @@ void ath12k_mac_update_encap_decap_ext(struct ieee80211_vif *vif,
 {
 
 }
+
+static inline void ath12k_boot_kpi_extn(const char *fmt, ...)
+{
+}
 #else
 
 struct ath12k_dp_hw_group_extn {
@@ -2403,6 +2407,8 @@ ath12k_link_sta_find_by_addr_all_radios_extn(struct ath12k_hw *ah, const u8 *add
  */
 void ath12k_mac_update_encap_decap_ext(struct ieee80211_vif *vif,
 				       struct ath12k_vif *ahvif);
+
+void ath12k_boot_kpi_extn(const char *fmt, ...);
 
 /**
  * ath12k_wmi_set_non_country_host_service_flag_extn - Set host service flag in

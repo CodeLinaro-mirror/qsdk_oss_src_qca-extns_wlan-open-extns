@@ -30,6 +30,29 @@ struct ath12k_wmi_lowi_oem_resp {
 	bool indirect;
 };
 
+/* Inner FW TLV header carried at the start of the first ARRAY_BYTE TLV of a
+ * WMI_OEM_RESPONSE_EVENTID (LOWI). Mirrors wmi_rtt_oem_rsp_head defined in
+ * ath-tools/lowi/src/rtt_oem_interface.h -- do NOT pull that header in; keep
+ * this ath12k-local copy in sync if the FW ABI changes.
+ */
+struct ath12k_wmi_rtt_oem_rsp_head {
+	__le32 tlv_header;	/* tag:16 | len:16, see ATH12K_LOWI_TLV_GET_TAG() */
+	__le32 sub_type;
+	__le32 req_id;
+	__le32 fragment_info;
+	__le32 pdev_id;		/* FW pdev id the response is scoped to */
+	__le32 time_left;
+} __packed;
+
+/* TLV header: bits[31:16]=tag, bits[15:0]=len (matches lowi WMIRTT_TLV_* macros) */
+#define ATH12K_LOWI_TLV_GET_TAG(hdr)		((hdr) >> 16)
+/* WMIRTT_TLV_TAG_STRUC_wmi_rtt_oem_rsp_head value from the lowi enum
+ * (UNKNOWN=0, LAST_RESERVED=15, loop_start=16, loop_end=17,
+ *  FIRST_ARRAY_ENUM=ARRAY_UINT8=18, LAST_ARRAY_ENUM=31,
+ *  oem_req_head=32, oem_rsp_head=33).
+ */
+#define ATH12K_LOWI_TLV_TAG_OEM_RSP_HEAD	33
+
 #define ATH12K_LOWI_OEM_TIMEOUT_HZ (3 * HZ)
 /* reserved0[7:0] = radio_idx */
 #define ATH12K_LOWI_RESERVED0_RADIO_IDX_MASK		0xff

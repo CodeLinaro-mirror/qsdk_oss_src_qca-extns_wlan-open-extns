@@ -1778,9 +1778,12 @@ bool ath12k_control_beaconing_bootup_cac_check_extn(struct ath12k *ar,
 		ath12k_dbg(ar->ab, ATH12K_DBG_MAC,
 			   "vdev %d: boot-up CAC in progress, deferring vdev_up\n",
 			   arvif->vdev_id);
+		arvif->bootup_cac_vdev_up_deferred = true;
 		arvif->is_up = false;
 		return true;
 	}
+
+	arvif->bootup_cac_vdev_up_deferred = false;
 
 	/*
 	 * Boot-up CAC has completed; clear the CAC_RUNNING flag so that

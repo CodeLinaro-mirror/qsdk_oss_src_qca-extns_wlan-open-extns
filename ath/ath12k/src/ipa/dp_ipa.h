@@ -74,8 +74,10 @@ struct ipa_header {
 #define ATH12K_IPA_SET_PORT_IN_CCE_CONFIG_MASK  BIT(10)
 #define ATH12K_IPA_LOW_POWER_MODE_ENABLE_MASK   BIT(11)
 
-#define ATH12K_IPA_MAX_BANDWIDTH              4800
-#define ATH12K_IPA_MAX_BANDWIDTH_2G           1400
+#define ATH12K_IPA_MAX_BANDWIDTH			14400
+#define ATH12K_IPA_MAX_BANDWIDTH_2G			1400
+#define ATH12K_IPA_LINK_SPEED				3
+#define ATH12K_IPA_LINK_WIDTH				2
 
 #define ATH12K_IPA_UC_BW_MONITOR_LEVEL        3
 
@@ -513,6 +515,7 @@ struct ath12k_ipa_debug_info {
 
 int ath12k_dp_ipa_plugin_register_ops_extn(struct ath12k_base *ab);
 void ath12k_dp_ipa_plugin_deregister_ops_extn(struct ath12k_base *ab);
+void ath12k_dp_ipa_detach(struct ath12k_base *ab);
 void ath12k_ipa_update_ipa_config(struct ath12k_base *ab);
 
 int ath12k_dp_ipa_pci_smmu_fault_handler(struct iommu_domain *domain,

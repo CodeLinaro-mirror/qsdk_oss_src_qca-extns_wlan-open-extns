@@ -285,6 +285,26 @@ void ath12k_wifi6_dp_mon_rx_srng_cleanup(struct ath12k_dp *dp)
 		ath12k_wifi6_dp_mon_rx_buf_ring_pool_free(dp);
 }
 
+static struct sk_buff *
+ath12k_wifi6_dp_mon_status_skb_alloc(int buf_size)
+{
+	struct sk_buff *skb;
+
+	skb = dev_alloc_skb(buf_size + RX_MON_STATUS_BUF_RESERVATION +
+			    RX_MON_STATUS_BUF_ALIGN);
+	if (!skb)
+		return NULL;
+
+	skb_reserve(skb, RX_MON_STATUS_BUF_RESERVATION);
+	if (!IS_ALIGNED((unsigned long)skb->data, RX_MON_STATUS_BUF_ALIGN))
+		skb_reserve(skb, PTR_ALIGN(skb->data, RX_MON_STATUS_BUF_ALIGN) -
+			    skb->data);
+
+	memset(skb->data, 0, RX_MON_STATUS_BUF_SIZE);
+
+	return skb;
+}
+
 static int
 ath12k_wifi6_dp_mon_rx_status_bufs_replenish(struct ath12k_dp *dp,
 					     struct dp_rxdma_mon_ring *rx_ring,
@@ -302,19 +322,9 @@ ath12k_wifi6_dp_mon_rx_status_bufs_replenish(struct ath12k_dp *dp,
 	int allocated_entries = 0;
 
 	list_for_each_entry_safe(rx_desc, tmp_rx_desc, used_list, list) {
-		skb = dev_alloc_skb(rx_desc_pool->buf_size);
+		skb = ath12k_wifi6_dp_mon_status_skb_alloc(rx_desc_pool->buf_size);
 		if (!skb)
 			break;
-
-		skb_reserve(skb, RX_MON_STATUS_BUF_RESERVATION);
-		if (!IS_ALIGNED((unsigned long)skb->data,
-				RX_MON_STATUS_BUF_ALIGN)) {
-			skb_pull(skb,
-				 PTR_ALIGN(skb->data, RX_MON_STATUS_BUF_ALIGN) -
-				 skb->data);
-		}
-
-		memset(skb->data, 0, RX_MON_STATUS_BUF_SIZE);
 		paddr = dma_map_single(ab->dev, skb->data,
 				       rx_desc_pool->buf_size,
 				       DMA_FROM_DEVICE);
@@ -867,14 +877,9 @@ ath12k_wifi6_dp_mon_rx_alloc_status_buf(struct ath12k_dp *dp)
 	struct sk_buff *skb = NULL;
 	dma_addr_t paddr;
 
-	skb = dev_alloc_skb(RX_MON_STATUS_BUF_SIZE);
+	skb = ath12k_wifi6_dp_mon_status_skb_alloc(RX_MON_STATUS_BUF_SIZE);
 	if (!skb)
 		goto fail_alloc_skb;
-
-	if (!IS_ALIGNED((unsigned long)skb->data, RX_MON_STATUS_BUF_ALIGN))
-		skb_pull(skb, PTR_ALIGN(skb->data, RX_MON_STATUS_BUF_ALIGN) - skb->data);
-
-	memset(skb->data, 0, RX_MON_STATUS_BUF_SIZE);
 
 	paddr = dma_map_single(ab->dev, skb->data,
 			       RX_MON_STATUS_BUF_SIZE,

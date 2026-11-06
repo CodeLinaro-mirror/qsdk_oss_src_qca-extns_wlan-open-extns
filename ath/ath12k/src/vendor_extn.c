@@ -14993,8 +14993,8 @@ int ath12k_vendor_set_wifi_config_extn(struct wiphy *wiphy, struct nlattr **tb,
 		rcu_read_lock();
 		sta = ieee80211_find_sta(vif, peer_addr);
 		if (!sta) {
-			ath12k_err(NULL, "ieee80211_find_sta failed for %pM\n",
-				   peer_addr);
+			ath12k_dbg(NULL, ATH12K_DBG_CFG,
+				   "ieee80211_find_sta failed for %pM\n", peer_addr);
 			rcu_read_unlock();
 			return -ENOENT;
 		}

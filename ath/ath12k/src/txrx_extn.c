@@ -1421,10 +1421,11 @@ static int ath12k_vendor_home_offchan_tx_rx_frame(struct ath12k_home_offchan_par
 	 * Cancel command will invoke the event hanlder in the callee which will
 	 * will unlock the mutex post sending the event to user space
 	 */
-	ret = mutex_lock_interruptible(&raw_pkt_ctx->raw_ctx_mutex);
-	if (ret) {
-		ath12k_err(ar->ab, "[TXN:0x%x] Failed to acquire raw_ctx_mutex: %d\n", transaction_id, ret);
-		return ret;
+	if (!mutex_trylock(&raw_pkt_ctx->raw_ctx_mutex)) {
+		ath12k_warn(ar->ab,
+			    "Home/off-channel operation busy: func=%u freq=%d home_chan=%d transaction_id=0x%x\n",
+			    func, freq, is_home_channel, transaction_id);
+		return -EBUSY;
 	}
 
 	ath12k_dbg(ar->ab, ATH12K_DBG_WMI,

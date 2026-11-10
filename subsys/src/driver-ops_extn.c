@@ -1753,8 +1753,7 @@ static void ieee80211_mesh_install_gtks_for_peer(struct ieee80211_sub_if_data *s
 	if (!link)
 		return;
 
-	for (int i = MANAGED_MESH_VAP_CCMP256_KEY_BASE;
-	     i < MANAGED_MESH_VAP_CCMP_KEY_BASE; i++) {
+	for (int i = 0; i < NUM_DEFAULT_KEYS; i++) {
 		key = wiphy_dereference(sdata->local->hw.wiphy, link->gtk[i]);
 		if (!key)
 			continue;

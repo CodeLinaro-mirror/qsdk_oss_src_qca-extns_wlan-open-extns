@@ -15632,12 +15632,14 @@ int ath12k_vendor_get_rropinfo(struct wiphy *wiphy,
  * @hw_link_id: Hardware link identifier
  * @event_type: Vendor-defined recovery event type
  * (e.g., ASSERT, RECOVERY_DONE, COREDUMP_COMPLETE)
+ * @recovery_mode: Configured recovery mode
  *
  * Return: 0 on success or a negative error code on failure.
  */
 int ath12k_vendor_fw_recovery_event(struct wiphy *wiphy,
 				    struct wireless_dev *wdev,
-				    u8 hw_link_id, u8 radio_idx, int event_type)
+				    u8 hw_link_id, u8 radio_idx, int event_type,
+				    u8 recovery_mode)
 {
 	struct sk_buff *skb;
 
@@ -15660,9 +15662,13 @@ int ath12k_vendor_fw_recovery_event(struct wiphy *wiphy,
 		kfree_skb(skb);
 		return -EINVAL;
 	}
+	if (nla_put_u8(skb, QCA_WLAN_VENDOR_FW_RECOVERY_MODE, recovery_mode)) {
+		kfree_skb(skb);
+		return -EINVAL;
+	}
 
-	ath12k_info(NULL, "send event to userspace hw_link_id %u radio_idx %u event type is %d\n",
-		    hw_link_id, radio_idx, event_type);
+	ath12k_info(NULL, "send event to userspace hw_link_id %u radio_idx %u event type is %d mode %d\n",
+		    hw_link_id, radio_idx, event_type, recovery_mode);
 	cfg80211_vendor_event(skb, GFP_KERNEL);
 
 	return 0;
@@ -16128,13 +16134,19 @@ fail:
 /* Send one recovery event for a single radio. */
 void ath12k_vendor_send_radio_event(struct ath12k *ar, u8 event_flag)
 {
+	u8 recovery_mode = QCA_NL80211_VENDOR_FW_RECOVERY_EVENT_RECOVERY_MODE_INVALID;
+
 	if (ar && ar->ah && ar->ah->hw && ar->ah->hw->wiphy) {
+		if (ar->ab->fw_recovery_support)
+			recovery_mode = ar->ab->ag->recovery_mode;
+
 		ath12k_vendor_fw_recovery_event(ar->ah->hw->wiphy, NULL,
 						ar->hw_link_id,
 						ar->radio_idx,
-						event_flag);
-		ath12k_info(ar->ab, "FW recovery vendor event send: event_type: %u link: %u, radio_idx: %u\n",
-			    event_flag, ar->hw_link_id, ar->radio_idx);
+						event_flag,
+						recovery_mode);
+		ath12k_info(ar->ab, "FW recovery vendor event send: event_type: %u mode: %u link: %u, radio_idx: %u\n",
+			    event_flag, recovery_mode, ar->hw_link_id, ar->radio_idx);
 	} else {
 		ath12k_err(ar ? ar->ab : NULL,
 			   "Cannot send recovery vendor event: invalid radio context\n");

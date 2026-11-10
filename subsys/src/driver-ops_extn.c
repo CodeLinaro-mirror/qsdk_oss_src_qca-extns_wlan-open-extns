@@ -331,7 +331,7 @@ bool ieee80211_diagnostic_sta_active_extn(struct ieee80211_local *local,
 EXPORT_SYMBOL(ieee80211_diagnostic_sta_active_extn);
 
 /**
- * ieee80211_any_ap_mon_vap_up_extn - checks if any AP/Meraki-mesh/Monitor vif on
+ * ieee80211_any_ap_mon_vap_up_extn - checks if any AP/managed-mesh/Monitor vif on
  * target_radio_idx is operating and up or not
  * @local: mac80211 local state
  * @target_radio_idx: radio index
@@ -716,6 +716,7 @@ enum ieee80211_encrypt {
         ENCRYPT_MGMT,
         ENCRYPT_DATA,
 };
+
 /**
  * ieee80211_mesh_ap_setup: Mesh AP setup
  * 	Called in ieee80211_start_ap() when bringing up mesh interface
@@ -4119,6 +4120,264 @@ int ieee80211_subif_start_xmit_raw_mesh(struct ieee80211_sub_if_data *sdata,
 	return NETDEV_TX_OK;
 }
 EXPORT_SYMBOL(ieee80211_subif_start_xmit_raw_mesh);
+
+/* Replace the pairwise slot for one cipher-matching peer.  No delete-first.
+ * Caller must verify cipher match before calling.
+ */
+static int ieee80211_managed_mesh_peer_ptk_update(struct wiphy *wiphy,
+					struct ieee80211_sub_if_data *sdata,
+					struct sta_info *sta,
+					u8 gtk_idx,
+					struct key_params *kp)
+{
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+	struct net_device *dev = sdata->dev;
+	u8 peer_slot = managed_mesh_gtk_idx_to_peer_slot(gtk_idx);
+	int ret;
+
+	lockdep_assert_wiphy(wiphy);
+
+	if (!rdev || !rdev->ops || !rdev->ops->add_key)
+		return -EOPNOTSUPP;
+
+	ret = rdev->ops->add_key(wiphy, dev,
+				 MANAGED_MESH_SET_KEY_DEFAULT_LINK_ID,
+				 peer_slot, true, sta->sta.addr, kp);
+	if (ret)
+		pr_warn_ratelimited("managed_mesh_dbg gtk_refresh: add_key PTK slot=%u failed for peer %pM (ret=%d)\n",
+				    peer_slot, sta->sta.addr, ret);
+	return ret;
+}
+
+/* Replace the per-peer GTK copy via drv_set_key() */
+static int ieee80211_managed_mesh_peer_gtk_copy_update(struct wiphy *wiphy,
+					struct ieee80211_sub_if_data *sdata,
+					struct sta_info *sta,
+					u8 gtk_idx,
+					int link_id)
+{
+	struct ieee80211_link_data *link;
+	struct ieee80211_key *bss_gtk;
+	int ret;
+
+	lockdep_assert_wiphy(wiphy);
+
+	if (!ieee80211_vif_is_mld(&sdata->vif) || link_id < 0) {
+		link = &sdata->deflink;
+	} else {
+		link = wiphy_dereference(wiphy, sdata->link[link_id]);
+		if (!link)
+			return -ENOLINK;
+	}
+
+	bss_gtk = wiphy_dereference(wiphy, link->gtk[gtk_idx]);
+	if (!bss_gtk)
+		return -ENOENT;
+
+	ret = drv_set_key(sdata->local, SET_KEY, sdata, &sta->sta, &bss_gtk->conf);
+	if (ret)
+		pr_warn_ratelimited("managed_mesh_dbg gtk_refresh: set_key GTK copy idx=%u failed for peer %pM (ret=%d)\n",
+				    gtk_idx, sta->sta.addr, ret);
+	return ret;
+}
+
+/* Delete the pairwise slot for one cipher-matching peer.
+ * Caller must verify cipher match before calling
+ */
+static int ieee80211_managed_mesh_peer_ptk_delete(struct wiphy *wiphy,
+					struct ieee80211_sub_if_data *sdata,
+					struct sta_info *sta,
+					u8 gtk_idx)
+{
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+	struct net_device *dev = sdata->dev;
+	u8 peer_slot = managed_mesh_gtk_idx_to_peer_slot(gtk_idx);
+	int ret;
+
+	lockdep_assert_wiphy(wiphy);
+
+	if (!rdev || !rdev->ops || !rdev->ops->del_key)
+		return -EOPNOTSUPP;
+
+	ret = rdev->ops->del_key(wiphy, dev,
+				 MANAGED_MESH_SET_KEY_DEFAULT_LINK_ID,
+				 peer_slot, true, sta->sta.addr);
+	if (ret)
+		pr_warn_ratelimited("managed_mesh_dbg gtk_refresh: del_key PTK slot=%u failed for peer %pM (ret=%d%s)\n",
+				    peer_slot, sta->sta.addr, ret,
+				    ret == -ENOENT ? ", key absent" : "");
+	return ret;
+}
+
+/* Disable the per-peer GTK copy via drv_set_key() */
+static int ieee80211_managed_mesh_peer_gtk_copy_delete(struct wiphy *wiphy,
+					struct ieee80211_sub_if_data *sdata,
+					struct sta_info *sta,
+					u8 gtk_idx,
+					int link_id)
+{
+	struct ieee80211_link_data *link;
+	struct ieee80211_key *bss_gtk;
+	int ret;
+
+	lockdep_assert_wiphy(wiphy);
+
+	if (!ieee80211_vif_is_mld(&sdata->vif) || link_id < 0) {
+		link = &sdata->deflink;
+	} else {
+		link = wiphy_dereference(wiphy, sdata->link[link_id]);
+		if (!link)
+			return -ENOLINK;
+	}
+
+	bss_gtk = wiphy_dereference(wiphy, link->gtk[gtk_idx]);
+	if (!bss_gtk)
+		return -ENOENT;
+
+	ret = drv_set_key(sdata->local, DISABLE_KEY, sdata, &sta->sta,
+			  &bss_gtk->conf);
+	if (ret)
+		pr_warn_ratelimited("managed_mesh_dbg gtk_refresh: disable GTK copy idx=%u failed for peer %pM (ret=%d)\n",
+				    gtk_idx, sta->sta.addr, ret);
+	return ret;
+}
+
+/* Propagate a BSS GTK update to all keyed mesh peers */
+void ieee80211_managed_mesh_propagate_gtk_update(struct ieee80211_sub_if_data *sdata,
+						 u8 gtk_idx,
+						 struct key_params *kp,
+						 int link_id)
+{
+	struct wiphy *wiphy = sdata->local->hw.wiphy;
+	struct key_params peer_kp = {};
+	struct sta_info *sta;
+	u32 expected_cipher;
+	int peer_count = 0;
+	int ptk_attempted = 0;
+	int ptk_fail_count = 0;
+	int gtk_copy_fail_count = 0;
+
+	lockdep_assert_wiphy(wiphy);
+
+	if (!IEEE80211_EXTN_VAP_IS_MESH_MODE(sdata->wdev.vap_submode))
+		return;
+
+	expected_cipher = managed_mesh_gtk_idx_to_cipher(gtk_idx);
+
+	/* Validate cipher against the managed-mesh slot policy. */
+	if (kp->cipher != expected_cipher) {
+		pr_warn_ratelimited("managed_mesh_dbg: GTK[%u] cipher 0x%08x != slot policy 0x%08x; skipping peer walk\n",
+				    gtk_idx, kp->cipher, expected_cipher);
+		return;
+	}
+
+	/* Build per-peer kp: same key bytes, always RX+TX mode. */
+	peer_kp.key     = kp->key;
+	peer_kp.key_len = kp->key_len;
+	peer_kp.cipher  = kp->cipher;
+	peer_kp.mode    = NL80211_KEY_RX_TX;
+
+	/* Walk all keyed mesh peers under the wiphy lock (serialises sta_info removal).
+	 * PTK: cipher-specific. GTK copy: all peers. Failures tracked separately.
+	 */
+	list_for_each_entry(sta, &sdata->local->sta_list, list) {
+		if (sta->sdata != sdata)
+			continue;
+		if (!sta->sta.sta_extn.peer_info.is_mesh_peer)
+			continue;
+		if (!sta->sta.sta_extn.peer_info.key_installed)
+			continue;
+
+		peer_count++;
+
+		if (sta->sta.sta_extn.peer_info.peer_ucast_cipher == expected_cipher) {
+			ptk_attempted++;
+			if (ieee80211_managed_mesh_peer_ptk_update(wiphy, sdata,
+								   sta, gtk_idx, &peer_kp))
+				ptk_fail_count++;
+		}
+
+		if (ieee80211_managed_mesh_peer_gtk_copy_update(wiphy, sdata,
+								sta, gtk_idx,
+								link_id))
+			gtk_copy_fail_count++;
+	}
+
+	/* Restore default TX key if at least one PTK was successfully installed. */
+	if (ptk_attempted > ptk_fail_count) {
+		u8 def_idx = sdata->u.ap.if_ap_extn.mesh_default_key_idx;
+
+		if (def_idx >= NUM_DEFAULT_KEYS)
+			pr_warn_ratelimited("managed_mesh_dbg: mesh_default_key_idx=%u out of range, skipping TX key restore\n",
+					    def_idx);
+		else
+			drv_set_default_unicast_key(sdata->local, sdata, def_idx);
+	}
+
+	if (ptk_fail_count || gtk_copy_fail_count)
+		pr_warn_ratelimited("managed_mesh_dbg: GTK[%u] UPDATE: ptk_failures=%d/%d gtk_copy_failures=%d/%d\n",
+				    gtk_idx, ptk_fail_count, ptk_attempted,
+				    gtk_copy_fail_count, peer_count);
+	else if (peer_count)
+		pr_debug_ratelimited("managed_mesh_dbg: GTK[%u] UPDATE: %d peers (%d ptk, %d gtk copies)\n",
+				     gtk_idx, peer_count, ptk_attempted, peer_count);
+}
+EXPORT_SYMBOL(ieee80211_managed_mesh_propagate_gtk_update);
+
+/* Propagate a BSS GTK deletion to all keyed mesh peers */
+void ieee80211_managed_mesh_propagate_gtk_delete(struct ieee80211_sub_if_data *sdata,
+						 u8 gtk_idx,
+						 int link_id)
+{
+	struct wiphy *wiphy = sdata->local->hw.wiphy;
+	u32 expected_cipher;
+	struct sta_info *sta;
+	int peer_count = 0;
+	int ptk_attempted = 0;
+	int ptk_fail_count = 0;
+	int gtk_copy_fail_count = 0;
+
+	lockdep_assert_wiphy(wiphy);
+
+	if (!IEEE80211_EXTN_VAP_IS_MESH_MODE(sdata->wdev.vap_submode))
+		return;
+
+	expected_cipher = managed_mesh_gtk_idx_to_cipher(gtk_idx);
+
+	/* Walk all keyed mesh peers under the wiphy lock (serialises sta_info removal). */
+	list_for_each_entry(sta, &sdata->local->sta_list, list) {
+		if (sta->sdata != sdata)
+			continue;
+		if (!sta->sta.sta_extn.peer_info.is_mesh_peer)
+			continue;
+		if (!sta->sta.sta_extn.peer_info.key_installed)
+			continue;
+
+		peer_count++;
+
+		if (sta->sta.sta_extn.peer_info.peer_ucast_cipher == expected_cipher) {
+			ptk_attempted++;
+			if (ieee80211_managed_mesh_peer_ptk_delete(wiphy, sdata,
+								   sta, gtk_idx))
+				ptk_fail_count++;
+		}
+
+		if (ieee80211_managed_mesh_peer_gtk_copy_delete(wiphy, sdata,
+								sta, gtk_idx,
+								link_id))
+			gtk_copy_fail_count++;
+	}
+
+	if (ptk_fail_count || gtk_copy_fail_count)
+		pr_warn_ratelimited("managed_mesh_dbg: GTK[%u] DELETE: ptk_failures=%d/%d gtk_copy_failures=%d/%d\n",
+				    gtk_idx, ptk_fail_count, ptk_attempted,
+				    gtk_copy_fail_count, peer_count);
+	else if (peer_count)
+		pr_debug_ratelimited("managed_mesh_dbg: GTK[%u] DELETE: %d peers (%d ptk, %d gtk copies)\n",
+				     gtk_idx, peer_count, ptk_attempted, peer_count);
+}
+EXPORT_SYMBOL(ieee80211_managed_mesh_propagate_gtk_delete);
+
 #endif /* CPTCFG_QCN_EXTN_MESH_SUPPORT */
 
 bool ieee80211_vht_11ng_enabled_extn(struct ieee80211_vif *vif,

@@ -167,27 +167,27 @@ static int __proc_ipv6_icmp_tx(struct extap_extn *ee, struct sk_buff *skb)
 
 	icmp6h = (struct icmp6hdr *)skb_transport_header(skb);
 	switch (icmp6h->icmp6_type) {
+	case NDISC_ROUTER_SOLICITATION:
+	case NDISC_ROUTER_ADVERTISEMENT:
 	case NDISC_NEIGHBOUR_SOLICITATION:
 	case NDISC_NEIGHBOUR_ADVERTISEMENT:
+	case NDISC_REDIRECT:
 		err = extap_parse_ndisc(ee, skb, ndisc_tx_opts);
 		if (err < 0)
 			return err;
 
+		/* LL option changed; recompute ICMPv6 csum over on-wire length. */
+		len = skb->len - skb_transport_offset(skb);
+		icmp6h->icmp6_cksum = 0;
+		icmp6h->icmp6_cksum = csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr,
+						      len, IPPROTO_ICMPV6,
+						      csum_partial(icmp6h, len, 0));
 		break;
 
 	default:
+		/* Not an NDP message we modify; leave the checksum intact. */
 		break;
 	}
-
-	/*
-	 * We may have changed the ICMP payload, hence recompute the csum.
-	 * Must zero the checksum field first so it does not feed into csum_partial.
-	 */
-	len = ntohs(ip6h->payload_len);
-	icmp6h->icmp6_cksum = 0;
-	icmp6h->icmp6_cksum = csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr,
-					      len, IPPROTO_ICMPV6,
-					      csum_partial(icmp6h, len, 0));
 
 	return 0;
 }
@@ -263,8 +263,20 @@ static bool __ipv6_is_ndisc(struct sk_buff *skb)
 		return false;
 
 	icmp6h = (const struct icmp6hdr *)(ip6h + 1);
-	return icmp6h->icmp6_type == NDISC_NEIGHBOUR_SOLICITATION ||
-	       icmp6h->icmp6_type == NDISC_NEIGHBOUR_ADVERTISEMENT;
+
+	/* All NDP types with an LL-address option must skip the fast path
+	 * so __proc_ipv6_tx() rewrites it to the VAP MAC.
+	 */
+	switch (icmp6h->icmp6_type) {
+	case NDISC_ROUTER_SOLICITATION:
+	case NDISC_ROUTER_ADVERTISEMENT:
+	case NDISC_NEIGHBOUR_SOLICITATION:
+	case NDISC_NEIGHBOUR_ADVERTISEMENT:
+	case NDISC_REDIRECT:
+		return true;
+	default:
+		return false;
+	}
 }
 
 /**

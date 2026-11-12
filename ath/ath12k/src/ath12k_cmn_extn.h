@@ -62,9 +62,20 @@ struct ath12k_mgmt;
 struct ath12k_mgmt_irq_grp;
 struct mgmt_srng;
 
+struct ath12k_peer_cap_info_extn {
+	struct list_head list;
+	u8 peer_addr[ETH_ALEN];
+	u8 higher_vhtmcs_supp;
+	u32 he_cap_info_internal;
+	bool qcn_node;
+};
+
 struct ath12k_vif_extn {
 	struct list_head peer_240mhz_list_extn;
 	spinlock_t data_lock;
+	struct list_head peer_cap_info_list;
+	spinlock_t peer_cap_info_lock;
+	bool peer_cap_info_list_initialized;
 	u8 ssid[IEEE80211_MAX_SSID_LEN];
 	u8 ssid_len;
 	u8 bssid[ETH_ALEN];
@@ -2353,6 +2364,11 @@ void ath12k_peer_assoc_h_he_cap_internal_extn(struct ath12k *ar,
 					      struct ath12k_link_sta *arsta,
 					      struct ath12k_wmi_peer_assoc_arg *arg,
 					      enum nl80211_band band);
+
+void ath12k_apply_peer_cap_info_extn(struct ath12k_vif *ahvif,
+				     struct ath12k_link_sta *arsta,
+				     struct ieee80211_link_sta *link_sta);
+void ath12k_clear_peer_cap_info_extn(struct ath12k_vif *ahvif);
 
 /**
  * ath12k_mac_vht_mcs10_11_ratemask_extn - Extend per-NSS VHT ratemask with

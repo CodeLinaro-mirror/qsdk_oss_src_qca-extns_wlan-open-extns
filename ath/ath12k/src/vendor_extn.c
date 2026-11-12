@@ -14958,6 +14958,111 @@ out:
 }
 
 
+static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
+						struct nlattr **tb)
+{
+	struct ath12k_peer_cap_info_extn *peer, *entry;
+	struct ath12k_vif *ahvif;
+	struct ath12k_link_sta *arsta;
+	struct ath12k_sta *ahsta;
+	struct ieee80211_sta *sta;
+	unsigned long links_map;
+	u8 peer_addr[ETH_ALEN];
+	u8 higher_vhtmcs_supp;
+	u32 he_cap_info_internal;
+	bool qcn_node;
+	bool has_peer_caps;
+	u8 link_id;
+
+	has_peer_caps = tb[QCA_WLAN_VENDOR_ATTR_CONFIG_VHT_MCS_10_11_PEER_SUPP] ||
+		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_HE_CAP_INFO_INTERNAL] ||
+		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE];
+	if (!has_peer_caps)
+		return 0;
+
+	if (!vif)
+		return -EINVAL;
+
+	if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_PEER_MAC]) {
+		nla_memcpy(peer_addr,
+			   tb[QCA_WLAN_VENDOR_ATTR_CONFIG_PEER_MAC], ETH_ALEN);
+	} else if (vif->type == NL80211_IFTYPE_STATION) {
+		ether_addr_copy(peer_addr, vif->bss_conf.bssid);
+	} else {
+		return -EINVAL;
+	}
+
+	higher_vhtmcs_supp =
+		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_VHT_MCS_10_11_PEER_SUPP] &&
+		nla_get_u8(tb[QCA_WLAN_VENDOR_ATTR_CONFIG_VHT_MCS_10_11_PEER_SUPP]) ?
+		0xff : 0;
+	he_cap_info_internal =
+		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_HE_CAP_INFO_INTERNAL] ?
+		nla_get_u32(tb[QCA_WLAN_VENDOR_ATTR_CONFIG_HE_CAP_INFO_INTERNAL]) : 0;
+	qcn_node = tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE] &&
+		nla_get_u8(tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE]);
+
+	if (vif->type == NL80211_IFTYPE_AP) {
+		ahvif = ath12k_vif_to_ahvif(vif);
+		if (!ahvif ||
+		    !ahvif->ath12k_vif_extn.peer_cap_info_list_initialized)
+			return -EINVAL;
+
+		entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+		if (!entry)
+			return -ENOMEM;
+
+		ether_addr_copy(entry->peer_addr, peer_addr);
+		entry->higher_vhtmcs_supp = higher_vhtmcs_supp;
+		entry->he_cap_info_internal = he_cap_info_internal;
+		entry->qcn_node = qcn_node;
+		INIT_LIST_HEAD(&entry->list);
+
+		spin_lock_bh(&ahvif->ath12k_vif_extn.peer_cap_info_lock);
+		list_for_each_entry(peer,
+				    &ahvif->ath12k_vif_extn.peer_cap_info_list,
+				    list) {
+			if (!ether_addr_equal(peer->peer_addr, peer_addr))
+				continue;
+
+			peer->higher_vhtmcs_supp = higher_vhtmcs_supp;
+			peer->he_cap_info_internal = he_cap_info_internal;
+			peer->qcn_node = qcn_node;
+			spin_unlock_bh(
+				&ahvif->ath12k_vif_extn.peer_cap_info_lock);
+			kfree(entry);
+			return 0;
+		}
+		list_add_tail(&entry->list,
+			      &ahvif->ath12k_vif_extn.peer_cap_info_list);
+		spin_unlock_bh(&ahvif->ath12k_vif_extn.peer_cap_info_lock);
+
+		return 0;
+	}
+
+	rcu_read_lock();
+	sta = ieee80211_find_sta(vif, peer_addr);
+	if (!sta) {
+		rcu_read_unlock();
+		return -ENOENT;
+	}
+
+	ahsta = ath12k_sta_to_ahsta(sta);
+	links_map = ahsta->links_map;
+	for_each_set_bit(link_id, &links_map, IEEE80211_MLD_MAX_NUM_LINKS) {
+		arsta = rcu_dereference(ahsta->link[link_id]);
+		if (!arsta)
+			continue;
+
+		arsta->arsta_extn.higher_vhtmcs_supp = higher_vhtmcs_supp;
+		arsta->arsta_extn.he_cap_info_internal = he_cap_info_internal;
+		arsta->arsta_extn.qcn_node = qcn_node;
+	}
+	rcu_read_unlock();
+
+	return 0;
+}
+
 int ath12k_vendor_set_wifi_config_extn(struct wiphy *wiphy, struct nlattr **tb,
 				       struct wireless_dev *wdev)
 {
@@ -14965,12 +15070,7 @@ int ath12k_vendor_set_wifi_config_extn(struct wiphy *wiphy, struct nlattr **tb,
 	struct ieee80211_vif *vif;
 	struct ath12k_vif *ahvif;
 	u8 allow_3addr_mc;
-	unsigned long links_map;
 	u8 link_id;
-	u8 peer_addr[ETH_ALEN];
-	struct ieee80211_sta *sta;
-	struct ath12k_link_sta *arsta;
-	struct ath12k_sta *ahsta = NULL;
 	int ret;
 
 	ret = ath12k_vendor_set_esp_params_extn(wiphy, tb, wdev);
@@ -14980,91 +15080,21 @@ int ath12k_vendor_set_wifi_config_extn(struct wiphy *wiphy, struct nlattr **tb,
 	}
 
 	vif = wdev_to_ieee80211_vif(wdev);
-
-	if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_PEER_MAC]) {
-		if (!vif) {
-			ath12k_err(NULL,
-				   "wdev_to_ieee80211_vif returned NULL\n");
-			return -EINVAL;
-		}
-
-		nla_memcpy(peer_addr, tb[QCA_WLAN_VENDOR_ATTR_CONFIG_PEER_MAC], ETH_ALEN);
-
-		rcu_read_lock();
-		sta = ieee80211_find_sta(vif, peer_addr);
-		if (!sta) {
-			ath12k_dbg(NULL, ATH12K_DBG_CFG,
-				   "ieee80211_find_sta failed for %pM\n", peer_addr);
-			rcu_read_unlock();
-			return -ENOENT;
-		}
-		ahsta = ath12k_sta_to_ahsta(sta);
-	} else if (vif && vif->type == NL80211_IFTYPE_STATION) {
-		/* STA mode: hostapd does not send PEER_MAC — use the AP
-		 * BSSID from the VIF's BSS config to find the single peer.
-		 */
-		rcu_read_lock();
-		ether_addr_copy(peer_addr, vif->bss_conf.bssid);
-		sta = ieee80211_find_sta(vif, vif->bss_conf.bssid);
-		if (sta)
-			ahsta = ath12k_sta_to_ahsta(sta);
-		else
-			rcu_read_unlock();
-	}
-
-	if (ahsta && tb[QCA_WLAN_VENDOR_ATTR_CONFIG_VHT_MCS_10_11_PEER_SUPP]) {
-		u8 supp;
-
-		links_map = ahsta->links_map;
-		supp = nla_get_u8(
-				tb[QCA_WLAN_VENDOR_ATTR_CONFIG_VHT_MCS_10_11_PEER_SUPP]);
-		/* Update higher_vhtmcs_supp on all active links for this peer.
-		 * This handles both non-MLO (deflink only) and MLO stations.
-		 */
-		for_each_set_bit(link_id, &links_map,
-				 IEEE80211_MLD_MAX_NUM_LINKS) {
-			arsta = ahsta->link[link_id];
-			if (arsta)
-				arsta->arsta_extn.higher_vhtmcs_supp = supp ? 0xff : 0;
-		}
-	}
-
-	if (ahsta && tb[QCA_WLAN_VENDOR_ATTR_CONFIG_HE_CAP_INFO_INTERNAL]) {
-		u32 he_cap;
-
-		links_map = ahsta->links_map;
-		he_cap = nla_get_u32(
-				tb[QCA_WLAN_VENDOR_ATTR_CONFIG_HE_CAP_INFO_INTERNAL]);
-
-		for_each_set_bit(link_id, &links_map,
-				 IEEE80211_MLD_MAX_NUM_LINKS) {
-			arsta = ahsta->link[link_id];
-			if (arsta)
-				arsta->arsta_extn.he_cap_info_internal = he_cap;
-		}
-	}
-
-	if (ahsta && tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE]) {
-		bool qcn_node = !!nla_get_u8(
-			tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE]);
-
-		links_map = ahsta->links_map;
-		for_each_set_bit(link_id, &links_map,
-				 IEEE80211_MLD_MAX_NUM_LINKS) {
-			arsta = ahsta->link[link_id];
-			if (arsta)
-				arsta->arsta_extn.qcn_node = qcn_node;
-		}
-	}
-
-	if (ahsta)
-		rcu_read_unlock();
+	ret = ath12k_vendor_set_peer_cap_info_extn(vif, tb);
+	if (ret)
+		return ret;
 
 	if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_NON_BEACON_BSS]) {
 		struct ath12k_link_vif *arvif_nb;
 		const u8 *netdev_addr;
 		bool found = false;
 		bool val;
+
+		if (!vif) {
+			ath12k_err(NULL,
+				   "wdev_to_ieee80211_vif returned NULL\n");
+			return -EINVAL;
+		}
 
 		ahvif = ath12k_vif_to_ahvif(vif);
 		if (!ahvif)

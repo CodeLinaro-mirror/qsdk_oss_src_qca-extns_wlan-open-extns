@@ -1403,6 +1403,96 @@ void ath12k_wmi_peer_migration_event_extn(struct ath12k_vif *ahvif)
 	spin_unlock_bh(&ahvif->ath12k_vif_extn.data_lock);
 }
 
+void ath12k_clear_peer_cap_info_extn(struct ath12k_vif *ahvif)
+{
+	struct ath12k_peer_cap_info_extn *peer, *tmp;
+	struct ath12k_vif_extn *vif_extn;
+
+	if (!ahvif)
+		return;
+
+	vif_extn = &ahvif->ath12k_vif_extn;
+	if (!vif_extn->peer_cap_info_list_initialized)
+		return;
+
+	spin_lock_bh(&vif_extn->peer_cap_info_lock);
+	list_for_each_entry_safe(peer, tmp, &vif_extn->peer_cap_info_list, list) {
+		list_del(&peer->list);
+		kfree(peer);
+	}
+	spin_unlock_bh(&vif_extn->peer_cap_info_lock);
+}
+
+void ath12k_apply_peer_cap_info_extn(struct ath12k_vif *ahvif,
+				     struct ath12k_link_sta *arsta,
+				     struct ieee80211_link_sta *link_sta)
+{
+	struct ath12k_peer_cap_info_extn *peer, *found_peer = NULL;
+	struct ath12k_vif_extn *vif_extn;
+	struct ath12k_sta *ahsta;
+	struct ath12k_link_sta *link_arsta;
+	unsigned long links_map;
+	u8 higher_vhtmcs_supp;
+	u32 he_cap_info_internal;
+	bool qcn_node;
+	u8 link_id;
+
+	if (!ahvif || !arsta)
+		return;
+
+	if (ahvif->vif && ahvif->vif->type == NL80211_IFTYPE_STATION) {
+		if (link_sta)
+			arsta->arsta_extn.higher_vhtmcs_supp =
+				link_sta->vht_mcs10_11_supp ? 0xff : 0;
+		return;
+	}
+
+	if (!arsta->ahsta)
+		return;
+
+	vif_extn = &ahvif->ath12k_vif_extn;
+	if (!vif_extn->peer_cap_info_list_initialized)
+		return;
+
+	ahsta = arsta->ahsta;
+	spin_lock_bh(&vif_extn->peer_cap_info_lock);
+	list_for_each_entry(peer, &vif_extn->peer_cap_info_list, list) {
+		if (ether_addr_equal(peer->peer_addr, ahsta->addr) ||
+		    ether_addr_equal(peer->peer_addr, arsta->addr)) {
+			list_del(&peer->list);
+			found_peer = peer;
+			break;
+		}
+	}
+	spin_unlock_bh(&vif_extn->peer_cap_info_lock);
+
+	if (!found_peer)
+		return;
+
+	higher_vhtmcs_supp = found_peer->higher_vhtmcs_supp;
+	he_cap_info_internal = found_peer->he_cap_info_internal;
+	qcn_node = found_peer->qcn_node;
+
+	arsta->arsta_extn.higher_vhtmcs_supp = higher_vhtmcs_supp;
+	arsta->arsta_extn.he_cap_info_internal = he_cap_info_internal;
+	arsta->arsta_extn.qcn_node = qcn_node;
+
+	rcu_read_lock();
+	links_map = ahsta->links_map;
+	for_each_set_bit(link_id, &links_map, IEEE80211_MLD_MAX_NUM_LINKS) {
+		link_arsta = rcu_dereference(ahsta->link[link_id]);
+		if (!link_arsta)
+			continue;
+
+		link_arsta->arsta_extn.higher_vhtmcs_supp = higher_vhtmcs_supp;
+		link_arsta->arsta_extn.he_cap_info_internal = he_cap_info_internal;
+		link_arsta->arsta_extn.qcn_node = qcn_node;
+	}
+	rcu_read_unlock();
+
+	kfree(found_peer);
+}
+
 void ath12k_mac_hw_allocate_extn(struct ieee80211_hw *hw,
 			  const struct ieee80211_ops_extn *ops_extn)
 {
@@ -2440,6 +2530,20 @@ void ath12k_mac_vht_mcs10_11_ratemask_extn(struct ath12k_link_vif *arvif,
 void ath12k_mac_op_add_interface_extn(struct ieee80211_hw *hw,
 				      struct ieee80211_vif *vif)
 {
+	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
+	struct ath12k_vif_extn *vif_extn;
+
+	if (ahvif) {
+		vif_extn = &ahvif->ath12k_vif_extn;
+		if (!vif_extn->peer_cap_info_list_initialized) {
+			spin_lock_init(&vif_extn->peer_cap_info_lock);
+			INIT_LIST_HEAD(&vif_extn->peer_cap_info_list);
+			vif_extn->peer_cap_info_list_initialized = true;
+		} else {
+			ath12k_clear_peer_cap_info_extn(ahvif);
+		}
+	}
+
 	ath12k_add_rtt_interface_extn(hw, vif);
 }
 EXPORT_SYMBOL(ath12k_mac_op_add_interface_extn);
@@ -2478,6 +2582,8 @@ void ath12k_mac_op_remove_interface_extn(struct ieee80211_hw *hw,
 	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
 	struct ath12k *ar;
 	int i;
+
+	ath12k_clear_peer_cap_info_extn(ahvif);
 
 	if (ahvif->vdev_type != WMI_VDEV_TYPE_STA)
 		return;

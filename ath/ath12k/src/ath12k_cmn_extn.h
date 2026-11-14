@@ -522,6 +522,18 @@ struct dcs_wlan_intr_user_cfg {
 	u8  user_max_cu;
 };
 
+
+/* DCS user-configured thresholds (from hostapd_cli),
+ * fallback to macros in dcs_extn.h when not set.
+ */
+struct dcs_npca_user_cfg {
+	u8 idle_cu_threshold;
+	u8 npca_on_obss_cu_idle_below;
+	u8 npca_off_obss_cu_idle_below;
+	u8 npca_on_obss_cu_idle_above;
+	u8 npca_off_obss_cu_idle_above;
+};
+
 struct wlan_intf_extn {
 	struct wmi_dcs_wlan_interference_stats prev_stats;
 	struct wmi_dcs_wlan_interference_stats curr_stats;
@@ -531,6 +543,7 @@ struct wlan_intf_extn {
 };
 
 struct npca_intf_extn {
+    struct dcs_npca_user_cfg npca_cfg;
     u8 en_threshold;
     u8 dis_threshold;
     u8 consec_samp;

@@ -242,8 +242,11 @@ void ath12k_ipa_cc_deinit(struct ath12k_base *ab)
 
 	cc = &ipa_ctx->cc;
 
-	/* Unregister callback before touching the ring */
-	if (dp) {
+	/* Unregister callback before touching the ring.
+	 * dp->dp_hw_grp is NULL after hw_group_unassign (rmmod path) —
+	 * the callback is already unreachable once the group is torn down.
+	 */
+	if (dp && dp->dp_hw_grp) {
 		dp_hw_grp_wifi8 = ath12k_get_dp_hw_group_wifi8(dp->dp_hw_grp);
 		if (dp_hw_grp_wifi8)
 			dp_hw_grp_wifi8->congstn.ipa_cc_check = NULL;

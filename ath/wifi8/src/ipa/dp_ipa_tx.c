@@ -1043,14 +1043,23 @@ static void ath12k_dp_ipa_tqm2sw6_poll_timer(struct timer_list *t)
 	struct ath12k_dp_wifi8_ipa *dp_wifi8_ipa =
 		from_timer(dp_wifi8_ipa, t, tqm2sw6_poll_timer);
 	struct ath12k_base *ab = dp_wifi8_ipa->dp_wifi8->dp->ab;
+	struct ath12k_hw_group *ag;
 
 	dp_wifi8_ipa->tqm2sw6_stats.timer_fires++;
 
 	if (!READ_ONCE(dp_wifi8_ipa->tqm2sw6_poller_active))
 		return;
 
-	if (!ab || !ab->ag || test_bit(ATH12K_GROUP_FLAG_SHUTDOWN, &ab->ag->flags) ||
-	    test_bit(ATH12K_GROUP_FLAG_RECOVERY, &ab->ag->flags))
+	if (!ab)
+		return;
+
+	/* READ_ONCE pairs with WRITE_ONCE in hw_group_unassign;
+	 * load ag once to avoid TOCTOU between NULL check and
+	 * flags access (ab->ag can go NULL during rmmod).
+	 */
+	ag = READ_ONCE(ab->ag);
+	if (!ag || test_bit(ATH12K_GROUP_FLAG_SHUTDOWN, &ag->flags) ||
+	    test_bit(ATH12K_GROUP_FLAG_RECOVERY, &ag->flags))
 		return;
 
 	napi_schedule(&dp_wifi8_ipa->tqm2sw6_napi_ctxt.napi);

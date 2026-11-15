@@ -1777,14 +1777,25 @@ void ath12k_dp_ipa_plugin_deregister_ops_extn(struct ath12k_base *ab)
 	if ((READ_ONCE(ipa_ctx->ab) == ab) && dp_ipa_enable()) {
 		g_ipa_is_ready = false;
 
-		ath12k_info(ab, "De-register IPA offload hdl:%u", ipa_ctx->hdl);
-		ath12k_dp_ipa_uc_ol_deinit(ab);
+		if (!ipa_ctx->handle_initialized) {
+			/* IPA UC was already torn down (e.g. by core_stop
+			 * during hw_group_cleanup).  Skip uc_ol_deinit but
+			 * still run SRNG cleanup — the ring structures live
+			 * in per-device dp_wifi8, not in the freed
+			 * dp_hw_grp.  Individual functions (e.g. cc_deinit)
+			 * guard their own dp_hw_grp accesses.
+			 */
+			ath12k_info(ab,
+				    "IPA offload hdl:%u already deinit, cleaning up SRNGs",
+				    ipa_ctx->hdl);
+		} else {
+			ath12k_info(ab, "De-register IPA offload hdl:%u",
+				    ipa_ctx->hdl);
+			ath12k_dp_ipa_uc_ol_deinit(ab);
+		}
+
 		ath12k_dp_ipa_arch_op_srng_cleanup(ab);
 		ipa_ctx->arch_ops = NULL;
-		/* Mark the context as orphaned so that any path still holding
-		 * a reference (e.g. ath12k_ipa_wlan_evt) sees ab == NULL and
-		 * returns early instead of dereferencing a freed pointer.
-		 * WRITE_ONCE pairs with READ_ONCE in all concurrent readers. */
 		WRITE_ONCE(ipa_ctx->ab, NULL);
 		ath12k_dp_ipa_config_free();
 	}

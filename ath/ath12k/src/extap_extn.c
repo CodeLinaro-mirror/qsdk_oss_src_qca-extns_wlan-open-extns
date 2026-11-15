@@ -144,7 +144,7 @@ int extap_xlate_dmac(struct extap_extn *ee, struct sk_buff *skb)
 
 	me = mac_db_entry_get(extap_get_db(ee), &k);
 	if (!me) {
-		atomic64_inc(&ee->stats.rx_misses);
+		atomic_inc(&ee->stats.rx_misses);
 		return -ENOENT;
 	}
 
@@ -360,20 +360,13 @@ void ath12k_extap_stats_dump(struct ath12k_vif *ahvif)
 	struct mac_db *db;
 
 	pr_info("EXTAP Stats: %pM\n", ahvif->vif->addr);
-	pr_info("TX Packets :           %lld\n",
-		atomic64_read(&s->tx_pkts));
-	pr_info("TX Converted :         %lld\n",
-		atomic64_read(&s->tx_conv));
-	pr_info("Tx DB learn errors :   %lld\n",
-		atomic64_read(&s->tx_learn_error));
-	pr_info("RX Packets :           %lld\n",
-		atomic64_read(&s->rx_pkts));
-	pr_info("RX Converted :         %lld\n",
-		atomic64_read(&s->rx_conv));
-	pr_info("Rx DB Lookup Miss :    %lld\n",
-		atomic64_read(&s->rx_misses));
-	pr_info("Unhandled protocol :   %lld\n",
-		atomic64_read(&s->rx_unhandled));
+	pr_info("TX Packets :           %d\n", atomic_read(&s->tx_pkts));
+	pr_info("TX Converted :         %d\n", atomic_read(&s->tx_conv));
+	pr_info("Tx DB learn errors :   %d\n", atomic_read(&s->tx_learn_error));
+	pr_info("RX Packets :           %d\n", atomic_read(&s->rx_pkts));
+	pr_info("RX Converted :         %d\n", atomic_read(&s->rx_conv));
+	pr_info("Rx DB Lookup Miss :    %d\n", atomic_read(&s->rx_misses));
+	pr_info("Unhandled protocol :   %d\n", atomic_read(&s->rx_unhandled));
 
 	rcu_read_lock_bh();
 	db = extap_get_db(ee);

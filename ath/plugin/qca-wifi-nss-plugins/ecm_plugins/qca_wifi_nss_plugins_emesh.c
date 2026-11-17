@@ -59,6 +59,33 @@ static inline uint32_t qca_wifi_nss_plugins_emesh_ecm_valid_to_wifi_valid(uint32
 	return 0;
 }
 
+#ifdef QCA_WIFI_NSS_PLUGINS_IPA_FSE
+/*
+ * qca_wifi_nss_plugins_emesh_set_stream_id()
+ *	No-op when IPA FSE owns the datapath; stream_id is not applicable.
+ */
+static inline void qca_wifi_nss_plugins_emesh_set_stream_id(struct ecm_classifier_emesh_sawf_flow_info *sawf_flow_info,
+		struct ath_dp_metadata_param *metadata)
+{
+}
+#else
+/*
+ * qca_wifi_nss_plugins_emesh_set_stream_id()
+ *	If stream_param is valid, extract stream_id and pass it to PPE.
+ */
+static inline void qca_wifi_nss_plugins_emesh_set_stream_id(struct ecm_classifier_emesh_sawf_flow_info *sawf_flow_info,
+		struct ath_dp_metadata_param *metadata)
+{
+	if (metadata->stream_param.valid) {
+		qca_wifi_nss_plugins_info("Wi-Fi 8 stream_param valid: stream_id=%u netdev=%s\n",
+				metadata->stream_param.stream_id,
+				metadata->sawf_param.netdev ? metadata->sawf_param.netdev->name : "null");
+		sawf_flow_info->out_stream_id = (uint16_t)metadata->stream_param.stream_id;
+		sawf_flow_info->out_stream_id_valid = (uint8_t)metadata->stream_param.valid;
+	}
+}
+#endif
+
 /*
  * qca_wifi_nss_plugins_emesh_sawf_get_mark_data()
  * 	get skb mark callback for EMESH-SAWF classifier.
@@ -105,13 +132,7 @@ static inline uint32_t qca_wifi_nss_plugins_emesh_sawf_get_mark_data(struct ecm_
 		sawf_flow_info->out_msduq = metadata.sawf_param.msduq;
 	}
 
-	if (metadata.stream_param.valid) {
-		qca_wifi_nss_plugins_info("Wi-Fi 8 stream_param valid: stream_id=%u netdev=%s\n",
-				metadata.stream_param.stream_id,
-				metadata.sawf_param.netdev ? metadata.sawf_param.netdev->name : "null");
-		sawf_flow_info->out_stream_id = (uint16_t)metadata.stream_param.stream_id;
-		sawf_flow_info->out_stream_id_valid = (uint8_t)metadata.stream_param.valid;
-	}
+	qca_wifi_nss_plugins_emesh_set_stream_id(sawf_flow_info, &metadata);
 
 	return result;
 }

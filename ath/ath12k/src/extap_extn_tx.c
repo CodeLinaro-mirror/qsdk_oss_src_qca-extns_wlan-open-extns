@@ -58,7 +58,7 @@ static int __proc_ipv4_arp_tx(struct extap_extn *ee, struct sk_buff *skb)
 	 * the broadcast flag logic in __proc_ipv4_dhcp_tx.
 	 */
 	if (!ipv4_is_zeronet(k.ip.v4.s_addr) && extap_learn(ee, &k)) {
-		atomic64_inc(&ee->stats.tx_learn_error);
+		atomic_inc(&ee->stats.tx_learn_error);
 		return -EINVAL;
 	}
 
@@ -240,7 +240,7 @@ static int __proc_ipv4_tx(struct extap_extn *ee, struct sk_buff *skb)
 	 * the fast path and bypass the broadcast-flag logic in dhcp_tx.
 	 */
 	if (!ipv4_is_zeronet(iph->saddr) && extap_learn(ee, &k)) {
-		atomic64_inc(&ee->stats.tx_learn_error);
+		atomic_inc(&ee->stats.tx_learn_error);
 		return -EINVAL;
 	}
 
@@ -319,7 +319,7 @@ static int __proc_ipv6_tx(struct extap_extn *ee, struct sk_buff *skb)
 
 	/* Learn source IPv6->MAC for non-multicast, non-any addresses */
 	if (extap_learn(ee, &k)) {
-		atomic64_inc(&ee->stats.tx_learn_error);
+		atomic_inc(&ee->stats.tx_learn_error);
 		return -EINVAL;
 	}
 
@@ -361,7 +361,7 @@ void ath12k_extap_tx(struct ath12k_vif *ahvif, struct sk_buff *skb)
 	struct ethhdr *eh;
 	int err = 0;
 
-	atomic64_inc(&ee->stats.tx_pkts);
+	atomic_inc(&ee->stats.tx_pkts);
 
 	/* PPE-VP fast xmit delivers the skb with mac_header unset, so anchor
 	 * the headers before eth_hdr() and the keygen (ip_hdr) lookups.
@@ -431,7 +431,7 @@ void ath12k_extap_tx(struct ath12k_vif *ahvif, struct sk_buff *skb)
 		return;
 	}
 done:
-	atomic64_inc(&ee->stats.tx_conv);
+	atomic_inc(&ee->stats.tx_conv);
 	rcu_read_unlock_bh();
 }
 EXPORT_SYMBOL(ath12k_extap_tx);

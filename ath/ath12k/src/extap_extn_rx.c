@@ -127,7 +127,7 @@ static int __proc_ipv4_arp_rx(struct extap_extn *ee, struct sk_buff *skb)
 		memcpy(&k.ip.v4.s_addr, ae->sender_ip, sizeof(k.ip.v4.s_addr));
 		me = mac_db_entry_get(extap_get_db(ee), &k);
 		if (!me) {
-			atomic64_inc(&ee->stats.rx_misses);
+			atomic_inc(&ee->stats.rx_misses);
 			return ENOENT;
 		}
 
@@ -150,7 +150,7 @@ static int __proc_ipv4_arp_rx(struct extap_extn *ee, struct sk_buff *skb)
 	memcpy(&k.ip.v4.s_addr, ae->target_ip, sizeof(k.ip.v4.s_addr));
 	me = mac_db_entry_get(extap_get_db(ee), &k);
 	if (!me) {
-		atomic64_inc(&ee->stats.rx_misses);
+		atomic_inc(&ee->stats.rx_misses);
 		return ENOENT;
 	}
 
@@ -224,7 +224,7 @@ static void __proc_ipv4_mcast_rx(struct extap_extn *ee, struct sk_buff *skb)
 		return;
 	}
 
-	atomic64_inc(&ee->stats.rx_misses);
+	atomic_inc(&ee->stats.rx_misses);
 
 	ip_eth_mc_map(iph->daddr, k.mac_addr);
 	ether_addr_copy(eth_hdr(skb)->h_dest, k.mac_addr);
@@ -259,7 +259,7 @@ static void __proc_ipv6_mcast_rx(struct extap_extn *ee, struct sk_buff *skb)
 		return;
 	}
 
-	atomic64_inc(&ee->stats.rx_misses);
+	atomic_inc(&ee->stats.rx_misses);
 
 	ipv6_eth_mc_map(&ip6h->daddr, k.mac_addr);
 	ether_addr_copy(eth_hdr(skb)->h_dest, k.mac_addr);
@@ -395,7 +395,7 @@ int ath12k_extap_rx(struct ath12k_vif *ahvif, struct sk_buff *skb)
 	skb_reset_mac_header(skb);
 	skb_set_network_header(skb, ETH_HLEN);
 
-	atomic64_inc(&ee->stats.rx_pkts);
+	atomic_inc(&ee->stats.rx_pkts);
 
 	eh = eth_hdr(skb);
 
@@ -433,7 +433,7 @@ int ath12k_extap_rx(struct ath12k_vif *ahvif, struct sk_buff *skb)
 
 	default: /* Unhandled protocol */
 		ip_pkt = false;
-		atomic64_inc(&ee->stats.rx_unhandled);
+		atomic_inc(&ee->stats.rx_unhandled);
 		return EXTAP_RX_BYPASS;
 	}
 
@@ -444,14 +444,14 @@ int ath12k_extap_rx(struct ath12k_vif *ahvif, struct sk_buff *skb)
 	if (likely(ip_pkt)) {
 		struct mac_db_entry *me = mac_db_entry_get(extap_get_db(ee), &k);
 		if (unlikely(!me)) {
-			atomic64_inc(&ee->stats.rx_misses);
+			atomic_inc(&ee->stats.rx_misses);
 			goto proc_pkt;
 		}
 
 		ether_addr_copy(eh->h_dest, me->mac_addr);
 		mac_db_entry_deref(me);
 
-		atomic64_inc(&ee->stats.rx_conv);
+		atomic_inc(&ee->stats.rx_conv);
 		rcu_read_unlock_bh();
 		return 0;
 	}
@@ -473,7 +473,8 @@ proc_pkt:
 	}
 
 	err = proc(ee, skb);
-	atomic64_add(!err, &ee->stats.rx_conv);
+	if (!err)
+		atomic_inc(&ee->stats.rx_conv);
 	rcu_read_unlock_bh();
 
 	return err;

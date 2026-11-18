@@ -75,13 +75,13 @@ struct extap_ndisc_opts {
  * Reset when the VAP is reinitialized.
  */
 struct extap_stats {
-	atomic64_t tx_pkts;		/* EXTAP Tx Packets */
-	atomic64_t tx_conv;		/* outbound SMAC rewrites */
-	atomic64_t tx_learn_error;	/* TX learn failures */
-	atomic64_t rx_pkts;		/* EXTAP Rx Packets */
-	atomic64_t rx_conv;		/* inbound DMAC rewrites */
-	atomic64_t rx_misses;		/* RX DB lookup misses */
-	atomic64_t rx_unhandled;	/* RX unhandled protocols */
+	atomic_t tx_pkts;		/* EXTAP Tx Packets */
+	atomic_t tx_conv;		/* outbound SMAC rewrites */
+	atomic_t tx_learn_error;	/* TX learn failures */
+	atomic_t rx_pkts;		/* EXTAP Rx Packets */
+	atomic_t rx_conv;		/* inbound DMAC rewrites */
+	atomic_t rx_misses;		/* RX DB lookup misses */
+	atomic_t rx_unhandled;		/* RX unhandled protocols */
 };
 
 /**

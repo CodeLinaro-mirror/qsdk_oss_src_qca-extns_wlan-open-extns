@@ -241,20 +241,36 @@ struct mesh_bss_conf {
 };
 
 /**
+ * enum mesh_mld_upgrade_state - ML/EHT upgrade lifecycle for a managed mesh peer
+ * @MESH_MLD_STATE_NOT_UPGRADED:            non-ML peer; no ML upgrade attempted
+ * @MESH_MLD_STATE_UPGRADE_PENDING: ML-IE validated; WMI peer reassoc in flight;
+ *                                  wifi7/wifi8 HW layer sends ml.enabled=1 but
+ *                                  peer is not yet considered upgraded
+ * @MESH_MLD_STATE_UPGRADED:        WMI peer reassoc confirmed by FW completion;
+ *                                  peer is EHT/MLD; mld_mac is used for WMI
+ */
+enum mesh_mld_upgrade_state {
+	MESH_MLD_STATE_NOT_UPGRADED = 0,
+	MESH_MLD_STATE_UPGRADE_PENDING,
+	MESH_MLD_STATE_UPGRADED,
+};
+
+/**
  * struct mesh_peer_mld_ctx - ML/EHT transition state for a managed mesh peer
- * @upgraded: True after a successful WMI peer re-association with ml_enabled=1;
- *   when set, wifi7/wifi8 HW layer uses mld_mac for WMI peer commands
- * @mld_mac: Peer MLD MAC address; seeded from the addlocalpeer command for
+ * @state: Current upgrade lifecycle state; tracks the three-phase transition
+ *   from HE (NONE) through WMI-in-flight (UPGRADE_PENDING) to FW-confirmed
+ *   EHT (UPGRADED); rolled back to NONE on WMI failure or timeout
+ * @mld_mac: Peer MLD MAC address; configured at peer-add time for
  *   explicit EHT peers and confirmed/overwritten on first successful ML-IE
- *   parse; pre-upgrade beacons with a mismatching MLD MAC set ml_ie_invalid;
- *   post-upgrade beacons with a changed MLD MAC trigger disconnect
+ *   parse; pre-upgrade peers with a mismatching MLD MAC set ml_ie_invalid;
+ *   post-upgrade peers with a changed MLD MAC trigger disconnect
  * @ml_ie_invalid: Set when ML-IE parse fails or MLD MAC mismatches;
  *   informational flag surfaced via peer_dump
- * @ml_upgrade_failed: Set when a WMI peer re-association for ML upgrade fails;
- *   upgraded is rolled back to false
+ * @ml_upgrade_failed: Set when a WMI peer re-association for ML upgrade fails
+ *   or times out; state is rolled back to NONE
  */
 struct mesh_peer_mld_ctx {
-	bool upgraded;
+	enum mesh_mld_upgrade_state state;
 	u8 mld_mac[ETH_ALEN];
 	bool ml_ie_invalid;
 	bool ml_upgrade_failed;

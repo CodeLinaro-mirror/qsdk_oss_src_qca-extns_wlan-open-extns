@@ -1321,11 +1321,11 @@
 
 #define ATH12K_CFG_SPECTRAL_SCAN_COUNT_MAX \
 	ATH12K_CFG_INI_UINT("spectral_scan_count_max", \
-	ATH12K_SPECTRAL_SCAN_COUNT_MIN, \
+	0, \
 	ATH12K_SPECTRAL_SCAN_COUNT_MAX_INI_MAX, \
 	ATH12K_SPECTRAL_SCAN_COUNT_MAX_INI_DEFAULT, \
 	ATH12K_CFG_VALUE_OR_CLAMP, \
-	"Max spectral scan buffers (512-4095, default 512); values outside range are clamped")
+	"Max spectral scan buffers (0=disabled, 512-4095, default 512); 1-511 raised to 512, >4095 capped to 4095")
 
 /* Note: This is a dev-only INI exposed for dealing with unanticipated scenarios */
 #define ATH12K_CFG_REO_MGMT_PATH_DISABLE \

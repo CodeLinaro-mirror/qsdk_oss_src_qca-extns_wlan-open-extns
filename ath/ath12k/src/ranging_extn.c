@@ -1645,6 +1645,21 @@ void ath12k_destroy_rtt_vdev_extn(struct ath12k *ar)
         if (!arvif)
                 return;
 
+        /* rtt_vif is not on ar->arvifs, so FW recovery does not reset it,
+         * while ath12k_mac_start() clears allocated_vdev_map. A clear bit
+         * means the vdev no longer exists in FW: free host state only,
+         * without WMI or vdev map/counter updates.
+         */
+        if (!(ar->allocated_vdev_map & (1LL << arvif->vdev_id))) {
+                ath12k_info(ar->ab,
+                            "[radio_idx:%u] rtt_vdev stale: vdev_id=%u allocated_map=0x%llx, free host state only\n",
+                            ar->radio_idx, arvif->vdev_id,
+                            ar->allocated_vdev_map);
+                kfree(arvif);
+                ar->ar_extn.rtt_vif = NULL;
+                return;
+        }
+
         /* Delete all FW PASN peers, cancel pending work, and free SW list.
          * ath12k_rtt_deinit_link_vif() handles peer_delete_all + cleanup.
          */

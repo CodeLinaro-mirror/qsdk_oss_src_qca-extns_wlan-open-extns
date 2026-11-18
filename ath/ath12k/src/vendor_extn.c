@@ -2387,6 +2387,12 @@ static int ath12k_vendor_get_txpower_resolution(struct ath12k_link_vif *arvif, u
 		return -EINVAL;
 
 	ar = arvif->ar;
+	if (test_bit(ATH12K_FLAG_CAC_RUNNING, &ar->dev_flags)) {
+		ath12k_warn(ar->ab,
+			    "CAC in progress. Please try again after completion\n");
+		return -EAGAIN;
+	}
+
 	params.pdev_id = ar->pdev->pdev_id;
 	params.vdev_id = arvif->vdev_id;
 	params.stats_id = WMI_REQUEST_PDEV_STAT;

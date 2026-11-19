@@ -3009,6 +3009,159 @@ static bool ath12k_chainmask_width_supported(u32 supported_caps,
 	}
 }
 
+#define ATH12K_VENDOR_MAX_BW_UNKNOWN (~0U)
+
+static u32 ath12k_vendor_get_radio_max_bw_by_band(struct ath12k *ar, u32 radio_band)
+{
+	u32 bw_5g;
+	u32 bw_6g;
+
+	switch (radio_band) {
+	case NON_5G_RADIO:
+		return ar->pdev->cap.band[NL80211_BAND_2GHZ].max_bw_supported;
+	case LOW_BAND_5G_RADIO:
+	case FULL_BAND_5G_RADIO:
+	case HIGH_BAND_5G_RADIO:
+		return ar->pdev->cap.band[NL80211_BAND_5GHZ].max_bw_supported;
+	case LOW_BAND_6G_RADIO:
+	case FULL_BAND_6G_RADIO:
+	case HIGH_BAND_6G_RADIO:
+		return ar->pdev->cap.band[NL80211_BAND_6GHZ].max_bw_supported;
+	case BAND_5G_6G_RADIO:
+		bw_5g = ar->pdev->cap.band[NL80211_BAND_5GHZ].max_bw_supported;
+		bw_6g = ar->pdev->cap.band[NL80211_BAND_6GHZ].max_bw_supported;
+		return bw_5g > bw_6g ? bw_5g : bw_6g;
+	default:
+		return ATH12K_VENDOR_MAX_BW_UNKNOWN;
+	}
+}
+
+static u32 ath12k_vendor_get_radio_max_bw_supported(struct ath12k *ar)
+{
+	u32 radio_band;
+	u32 supported_bands;
+	u32 bw_5g;
+	u32 bw_6g;
+
+	if (!ar || !ar->pdev)
+		return ATH12K_VENDOR_MAX_BW_UNKNOWN;
+
+	radio_band = ath12k_vendor_get_radio_band_info(ar);
+	if (radio_band != NO_BAND_INFORMATION_AVAILABLE)
+		return ath12k_vendor_get_radio_max_bw_by_band(ar, radio_band);
+
+	supported_bands = ar->pdev->cap.supported_bands;
+
+	if (supported_bands > WMI_HOST_WLAN_2GHZ_5GHZ_CAP)
+		return ATH12K_VENDOR_MAX_BW_UNKNOWN;
+
+	if ((supported_bands & WMI_HOST_WLAN_2GHZ_CAP) &&
+	    !(supported_bands & WMI_HOST_WLAN_5GHZ_CAP))
+		return ar->pdev->cap.band[NL80211_BAND_2GHZ].max_bw_supported;
+
+	if (!ar->supports_6ghz)
+		return ar->pdev->cap.band[NL80211_BAND_5GHZ].max_bw_supported;
+
+	bw_5g = ar->pdev->cap.band[NL80211_BAND_5GHZ].max_bw_supported;
+	bw_6g = ar->pdev->cap.band[NL80211_BAND_6GHZ].max_bw_supported;
+
+	return bw_5g > bw_6g ? bw_5g : bw_6g;
+}
+
+static bool ath12k_vendor_width_allowed_by_max_bw(u32 max_bw,
+						   enum nl80211_chan_width width)
+{
+	enum wmi_host_channel_width host_bw;
+
+	if (max_bw == ATH12K_VENDOR_MAX_BW_UNKNOWN)
+		return true;
+
+	host_bw = ath12k_wmi_get_host_chan_width(width);
+	if (host_bw == WMI_HOST_CHAN_WIDTH_MAX)
+		return true;
+
+	return max_bw >= host_bw;
+}
+
+static void ath12k_vendor_dump_chainmask_tables(struct ath12k *ar)
+{
+	struct ath12k_pdev_cap *pdev_cap;
+	const struct ath12k_chainmask_caps *cap;
+	u32 radio_max_bw;
+	u32 width_20, width_40, width_80, width_160, width_80p80;
+	u32 i;
+
+	if (!ar || !ar->pdev) {
+		ath12k_err(NULL, "%s: invalid radio context\n", __func__);
+		return;
+	}
+
+	pdev_cap = &ar->pdev->cap;
+	if (!pdev_cap->num_chainmask_caps || !pdev_cap->chainmask_caps) {
+		ath12k_err(ar->ab, "Capabilities %p missing, num_chainmask_caps %d\n",
+			   pdev_cap->chainmask_caps,
+			   pdev_cap->num_chainmask_caps);
+		return;
+	}
+
+	radio_max_bw = ath12k_vendor_get_radio_max_bw_supported(ar);
+
+	ath12k_info(ar->ab, "------------- table ID: %u ---------------\n",
+		    pdev_cap->chainmask_table_id);
+	ath12k_info(ar->ab, "num valid chainmasks: %u\n",
+		    pdev_cap->num_chainmask_caps);
+
+	for (i = 0; i < pdev_cap->num_chainmask_caps; i++) {
+		cap = &pdev_cap->chainmask_caps[i];
+		width_20 = !!(cap->supported_caps & WMI_SUPPORT_CHAN_WIDTH_20);
+		width_40 = !!(cap->supported_caps & WMI_SUPPORT_CHAN_WIDTH_40);
+		width_80 = !!(cap->supported_caps & WMI_SUPPORT_CHAN_WIDTH_80);
+		width_160 = !!(cap->supported_caps & WMI_SUPPORT_CHAN_WIDTH_160);
+		width_80p80 = !!(cap->supported_caps & WMI_SUPPORT_CHAN_WIDTH_80P80);
+		width_20 &= ath12k_vendor_width_allowed_by_max_bw(
+			radio_max_bw, NL80211_CHAN_WIDTH_20);
+		width_40 &= ath12k_vendor_width_allowed_by_max_bw(
+			radio_max_bw, NL80211_CHAN_WIDTH_40);
+		width_80 &= ath12k_vendor_width_allowed_by_max_bw(
+			radio_max_bw, NL80211_CHAN_WIDTH_80);
+		width_160 &= ath12k_vendor_width_allowed_by_max_bw(
+			radio_max_bw, NL80211_CHAN_WIDTH_160);
+		width_80p80 &= ath12k_vendor_width_allowed_by_max_bw(
+			radio_max_bw, NL80211_CHAN_WIDTH_80P80);
+
+		ath12k_info(ar->ab, "chainmask num %u: 0x%08x\n",
+			    i, cap->chainmask);
+		ath12k_info(ar->ab, "         supports_chan_width_20: %u\n",
+			    width_20);
+		ath12k_info(ar->ab, "         supports_chan_width_40: %u\n",
+			    width_40);
+		ath12k_info(ar->ab, "         supports_chan_width_80: %u\n",
+			    width_80);
+		ath12k_info(ar->ab, "         supports_chan_width_160: %u\n",
+			    width_160);
+		ath12k_info(ar->ab, "         supports_chan_width_80P80: %u\n",
+			    width_80p80);
+		ath12k_info(ar->ab, "         chain_mask_2G: %u\n",
+			    !!(cap->supported_caps & WMI_SUPPORT_CHAIN_MASK_2G));
+		ath12k_info(ar->ab, "         chain_mask_5G: %u\n",
+			    !!(cap->supported_caps & WMI_SUPPORT_CHAIN_MASK_5G));
+		ath12k_info(ar->ab, "         chain_mask_tx: %u\n",
+			    !!(cap->supported_caps & WMI_SUPPORT_CHAIN_MASK_TX));
+		ath12k_info(ar->ab, "         chain_mask_rx: %u\n",
+			    !!(cap->supported_caps & WMI_SUPPORT_CHAIN_MASK_RX));
+		ath12k_info(ar->ab, "         supports_aDFS: %u\n",
+			    !!(cap->supported_caps & WMI_SUPPORT_CHAIN_MASK_ADFS));
+		ath12k_info(ar->ab, "         supports_aSpectral: %u\n",
+			    !!(cap->supported_caps & WMI_SUPPORT_AGILE_SPECTRAL));
+		ath12k_info(ar->ab, "         supports_aDFS_160: %u\n",
+			    !!(cap->supported_caps & WMI_SUPPORT_ADFS_160));
+		ath12k_info(ar->ab, "         supports_aSpectral_160: %u\n",
+			    !!(cap->supported_caps & WMI_SUPPORT_AGILE_SPECTRAL_160));
+		ath12k_info(ar->ab, "         supports_aDFS_320: %u\n",
+			    !!(cap->supported_caps & WMI_SUPPORT_ADFS_320));
+	}
+}
+
 /**
  * ath12k_chainmask_validate - Validate chainmask against capabilities
  * @ar: pointer to ath12k structure
@@ -14540,6 +14693,12 @@ static int ath12k_vendor_get_radio_params(struct ath12k *ar,
 			    ar->pdev_idx,
 			    ar->ab->target_caps.hw_min_tx_power,
 			    ar->ab->target_caps.hw_max_tx_power);
+		*value = 0;
+		ret = 0;
+		break;
+	case QCA_WLAN_VENDOR_RADIO_PARAM_DUMP_CHMSK_TBL:
+		ath12k_vendor_dump_chainmask_tables(ar);
+		*value = 0;
 		ret = 0;
 		break;
 	default:
@@ -14614,7 +14773,8 @@ int ath12k_vendor_get_wiphy_params_extn(struct wiphy *wiphy,
 
 	if ((param == QCA_WLAN_VENDOR_RADIO_PARAM_COUNTRY_ALPHA2 ||
 	     param == QCA_WLAN_VENDOR_RADIO_PARAM_COUNTRY_ID ||
-	     param == QCA_WLAN_VENDOR_RADIO_PARAM_REGDOMAIN) &&
+	     param == QCA_WLAN_VENDOR_RADIO_PARAM_REGDOMAIN ||
+	     param == QCA_WLAN_VENDOR_RADIO_PARAM_DUMP_CHMSK_TBL) &&
 	    radio_idx == INVALID_RADIO_INDEX)
 		radio_idx = 0;
 

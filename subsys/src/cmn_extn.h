@@ -442,6 +442,8 @@ struct ieee802_11_elems_extn {
 	u8 he_2xltf_160_80p80_supp;
 	u16 he_mcs_12_13_peer_cap;
 	bool he_mcs_12_13_peer_cap_present;
+	/* Board ID from QCN IE attr 0x10 (2-byte LE PCI device ID); 0 if absent. */
+	u16 board_id;
 };
 
 struct ieee80211_bss_extn {

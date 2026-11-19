@@ -14974,12 +14974,14 @@ static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
 	u8 higher_vhtmcs_supp;
 	u32 he_cap_info_internal;
 	bool qcn_node;
+	u16 board_id;
 	bool has_peer_caps;
 	u8 link_id;
 
 	has_peer_caps = tb[QCA_WLAN_VENDOR_ATTR_CONFIG_VHT_MCS_10_11_PEER_SUPP] ||
 		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_HE_CAP_INFO_INTERNAL] ||
-		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE];
+		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE] ||
+		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_BOARD_ID];
 	if (!has_peer_caps)
 		return 0;
 
@@ -15004,6 +15006,8 @@ static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
 		nla_get_u32(tb[QCA_WLAN_VENDOR_ATTR_CONFIG_HE_CAP_INFO_INTERNAL]) : 0;
 	qcn_node = tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE] &&
 		nla_get_u8(tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE]);
+	board_id = tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_BOARD_ID] ?
+		nla_get_u16(tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_BOARD_ID]) : 0;
 
 	if (vif->type == NL80211_IFTYPE_AP) {
 		ahvif = ath12k_vif_to_ahvif(vif);
@@ -15019,6 +15023,7 @@ static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
 		entry->higher_vhtmcs_supp = higher_vhtmcs_supp;
 		entry->he_cap_info_internal = he_cap_info_internal;
 		entry->qcn_node = qcn_node;
+		entry->board_id = board_id;
 		INIT_LIST_HEAD(&entry->list);
 
 		spin_lock_bh(&ahvif->ath12k_vif_extn.peer_cap_info_lock);
@@ -15031,6 +15036,7 @@ static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
 			peer->higher_vhtmcs_supp = higher_vhtmcs_supp;
 			peer->he_cap_info_internal = he_cap_info_internal;
 			peer->qcn_node = qcn_node;
+			peer->board_id = board_id;
 			spin_unlock_bh(
 				&ahvif->ath12k_vif_extn.peer_cap_info_lock);
 			kfree(entry);
@@ -15060,6 +15066,7 @@ static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
 		arsta->arsta_extn.higher_vhtmcs_supp = higher_vhtmcs_supp;
 		arsta->arsta_extn.he_cap_info_internal = he_cap_info_internal;
 		arsta->arsta_extn.qcn_node = qcn_node;
+		arsta->arsta_extn.board_id = board_id;
 	}
 	rcu_read_unlock();
 

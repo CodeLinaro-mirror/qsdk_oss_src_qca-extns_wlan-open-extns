@@ -571,7 +571,8 @@ int ath12k_get_best_primary_umac_w_rssi(struct ath12k_hw *ah,
 			continue;
 
 		if (!arvif->ar->ab->hw_params->is_plink_preferable) {
-			ath12k_err(NULL, "Skip UMAC selection ...\n");
+			ath12k_dbg_level(NULL, ATH12K_DBG_MAC, ATH12K_DBG_L2,
+					 "Skip UMAC selection ...\n");
 			psoc_id = ath12k_get_ab_device_id(arvif->ar->ab);
 			if (psoc_id >= 0 && psoc_id < ATH12K_MAX_SOCS)
 				plink_preferable[psoc_id] = false;

@@ -3905,13 +3905,21 @@ static void ath12k_wsi_bypass_workfn(struct work_struct *work)
 	kfree(w);
 }
 
+static int ath12k_vendor_mgmt_tx_power(struct ath12k_link_vif *arvif,
+				       struct ieee80211_vif *vif,
+				       struct ath12k_wifi_generic_params *params,
+				       u64 *value);
+
 /* Set link-vif level parameters
  * set 'reload' to true to send reload event to userspace */
 static int ath12k_vendor_set_arvif_params(struct ath12k_link_vif *arvif, u32 param,
-                                          u32 value, bool *reload, u32 flags,
-					  void *data, u32 data_len)
+					u32 value, bool *reload,
+					struct ieee80211_vif *vif,
+					struct ath12k_wifi_generic_params *params)
 {
 	struct ath12k *ar = arvif->ar;
+	void *data = params->data;
+	u32 data_len = params->data_len;
 	struct ieee80211_supported_band *sband;
 	const struct ieee80211_sta_he_cap *he_cap;
 	const struct ieee80211_sta_eht_cap *eht_cap;
@@ -3937,6 +3945,8 @@ static int ath12k_vendor_set_arvif_params(struct ath12k_link_vif *arvif, u32 par
 		NL80211_CHAN_WIDTH_20;
 
 	switch (param) {
+	case QCA_WLAN_VENDOR_VDEV_PARAM_MGMT_TX_POWER:
+		return ath12k_vendor_mgmt_tx_power(arvif, vif, params, NULL);
         case QCA_WLAN_VENDOR_VDEV_PARAM_TEST_RELOAD:
                 *reload = true;
                 ret = 0;
@@ -7944,6 +7954,78 @@ static int ath12k_vendor_set_vif_params_extn(struct ieee80211_vif *vif,
 /* Find the link-vif of the wdev with the link id to set params
  * If link id is invalid use the default link
  */
+static int ath12k_vendor_mgmt_tx_power(struct ath12k_link_vif *arvif,
+				       struct ieee80211_vif *vif,
+				       struct ath12k_wifi_generic_params *params,
+				       u64 *value)
+{
+	__le32 payload[2] = {0};
+	u32 subtype;
+	u32 power;
+	bool reload = false;
+	bool is_ap;
+	int ret = 0;
+
+	if (!arvif->ar)
+		return -ENOLINK;
+	lockdep_assert_wiphy(ath12k_ar_to_hw(arvif->ar)->wiphy);
+	is_ap = arvif->ahvif &&
+		arvif->ahvif->vif->type == NL80211_IFTYPE_AP;
+	if (value && !is_ap)
+		return -EOPNOTSUPP;
+	if (!params->data || params->data_len != (value ? sizeof(u32) : sizeof(payload)))
+		return -EINVAL;
+	memcpy(payload, params->data, params->data_len);
+	if (!value) {
+		power = le32_to_cpu(payload[0]);
+		ath12k_dbg(NULL, ATH12K_DBG_CFG,
+			   "vif: %p param: %d value: %d if: %d link: %d\n",
+			   vif, params->value, power,
+			   params->ifindex, params->link_id);
+	}
+	if (!is_ap)
+		return -EOPNOTSUPP;
+	subtype = le32_to_cpu(value ? payload[0] : payload[1]);
+	switch (subtype) {
+	case IEEE80211_STYPE_ASSOC_RESP:
+	case IEEE80211_STYPE_REASSOC_RESP:
+	case IEEE80211_STYPE_PROBE_RESP:
+	case IEEE80211_STYPE_BEACON:
+	case IEEE80211_STYPE_AUTH:
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (value) {
+		*value = subtype == IEEE80211_STYPE_BEACON ?
+			arvif->vap_cfg.bcn_tx_power :
+			arvif->vap_cfg.mgmt_tx_power[subtype >> 4];
+		return 0;
+	}
+	if (power > ATH12K_MGMT_TX_POWER_DEFAULT)
+		return -EINVAL;
+	if (!ret && subtype == IEEE80211_STYPE_BEACON) {
+		u32 beacon_param = QCA_WLAN_VENDOR_VDEV_PARAM_BCN_TX_POWER;
+
+		ret = ath12k_vendor_set_arvif_params(arvif, beacon_param,
+						     power, &reload, vif, params);
+	}
+	if (!ret && subtype != IEEE80211_STYPE_BEACON)
+		arvif->vap_cfg.mgmt_tx_power[subtype >> 4] = power;
+	arvif->vap_cfg.mgmt_tx_power_debug_pending &= ~BIT(subtype >> 4);
+	if (!ret && subtype != IEEE80211_STYPE_BEACON)
+		arvif->vap_cfg.mgmt_tx_power_debug_pending |= BIT(subtype >> 4);
+	ath12k_dbg(arvif->ar->ab, ATH12K_DBG_CFG,
+		   "MGMT-TXPOW CONFIG phy=%s hw_link=%u vdev=%u link=%u subtype=0x%02x power_raw=0x%02x backend=%s status=%d\n",
+		   wiphy_name(ath12k_ar_to_hw(arvif->ar)->wiphy),
+		   (unsigned int)arvif->ar->pdev->hw_link_id,
+		   arvif->vdev_id, (unsigned int)arvif->link_id, subtype,
+		   power, subtype == IEEE80211_STYPE_BEACON ? "beacon-wmi" :
+		   "host-cache",
+		   ret);
+	return ret;
+}
+
 int ath12k_vendor_set_wifi_params_extn(struct wiphy *wiphy,
 				       struct wireless_dev *wdev,
 				       struct ath12k_wifi_generic_params *params)
@@ -7956,7 +8038,7 @@ int ath12k_vendor_set_wifi_params_extn(struct wiphy *wiphy,
         u32 *data;
         u32 param;
         bool reload = false;
-        u32 value;
+	u32 value = 0;
         int ret = -1;
 
         lockdep_assert_wiphy(wiphy);
@@ -7965,13 +8047,17 @@ int ath12k_vendor_set_wifi_params_extn(struct wiphy *wiphy,
 	param = params->value;
 
         vif = wdev_to_ieee80211_vif(wdev);
-        if (!vif || !data)
+	if (!vif)
                 return -EINVAL;
 
-        value = *data;
-	ret = ath12k_vendor_set_vif_params_extn(vif, param, value);
-	if (ret != -EOPNOTSUPP)
-		return ret;
+	if (param != QCA_WLAN_VENDOR_VDEV_PARAM_MGMT_TX_POWER) {
+		if (!data)
+			return -EINVAL;
+		value = *data;
+		ret = ath12k_vendor_set_vif_params_extn(vif, param, value);
+		if (ret != -EOPNOTSUPP)
+			return ret;
+	}
 
         ahvif = ath12k_vif_to_ahvif(vif);
         if (!ahvif)
@@ -7991,13 +8077,14 @@ int ath12k_vendor_set_wifi_params_extn(struct wiphy *wiphy,
         }
         ar = arvif->ar;
 
-	ath12k_dbg(NULL, ATH12K_DBG_CFG,
-                   "vif: %p param: %d value: %d if: %d link: %d\n",
-                   vif, param, value,
-                   params->ifindex, params->link_id);
+	if (param != QCA_WLAN_VENDOR_VDEV_PARAM_MGMT_TX_POWER)
+		ath12k_dbg(NULL, ATH12K_DBG_CFG,
+			   "vif: %p param: %d value: %d if: %d link: %d\n",
+			   vif, param, value,
+			   params->ifindex, params->link_id);
 
-        ret = ath12k_vendor_set_arvif_params(arvif, param, value, &reload, params->flags,
-					     params->data, params->data_len);
+	ret = ath12k_vendor_set_arvif_params(arvif, param, value, &reload,
+					     vif, params);
 
         if (!ret && reload)
                 ath12k_vendor_event_iface_reload_link(wiphy, wdev, params->link_id);
@@ -12081,12 +12168,16 @@ static int ath12k_vendor_get_maxrate_vap(struct ath12k_link_vif *arvif,
 
 /* Get link-vif level parameters */
 static int ath12k_vendor_get_arvif_params(struct ath12k_link_vif *arvif,
-                                          u32 param, u64 *value)
+					u32 param, u64 *value,
+					struct ieee80211_vif *vif,
+					struct ath12k_wifi_generic_params *params)
 {
 	struct ath12k *ar = arvif->ar;
         int ret = -1;
 
 	switch (param) {
+	case QCA_WLAN_VENDOR_VDEV_PARAM_MGMT_TX_POWER:
+		return ath12k_vendor_mgmt_tx_power(arvif, vif, params, value);
        case PARAM_RADIO_TXCHAINSOFT:
                 *value = ar->cfg_tx_chainmask;
                 ret = 0;
@@ -14784,7 +14875,7 @@ int ath12k_vendor_get_wifi_params_extn(struct wiphy *wiphy,
 	ath12k_dbg(NULL, ATH12K_DBG_CFG,
 		   "vif: %p param: %d if: %d link: %d\n",
 		   vif, param, params->ifindex, params->link_id);
-	ret = ath12k_vendor_get_arvif_params(arvif, param, value);
+	ret = ath12k_vendor_get_arvif_params(arvif, param, value, vif, params);
 
 	return ret;
 }

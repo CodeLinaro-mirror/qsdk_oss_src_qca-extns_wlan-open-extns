@@ -447,7 +447,7 @@
 	ATH12K_CFG(ATH12K_CFG_REG_ENABLE_NON_COUNTRY_CHNLS_ON_SCAN_RADIO) \
 
 #define ATH12K_CFG_RESPONDER_11AZ_SUPPORT \
-	ATH12K_CFG_INI_BOOL("enable_responder_11az_support", false, \
+	ATH12K_CFG_INI_BOOL("enable_responder_11az_support", true, \
 	"Enable responder 11az ranging support")
 
 #define ATH12K_CFG_DP \

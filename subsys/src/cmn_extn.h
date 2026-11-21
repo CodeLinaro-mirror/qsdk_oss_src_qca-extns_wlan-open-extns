@@ -94,6 +94,28 @@ int ieee80211_skb_resize(struct ieee80211_sub_if_data *sdata,
 #define MANAGED_MESH_VAP_CCMP256_KEY_BASE   0  /* VAP source base for PSK-SHA256/CCMP-256 */
 #define MANAGED_MESH_VAP_CCMP_KEY_BASE      2  /* VAP source base for PSK/CCMP */
 
+/*
+ * Map a BSS GTK index to the corresponding pairwise peer key slot.
+ *   GTK 0 (CCMP-256, even) -> slot 2 (SLOT_A)
+ *   GTK 1 (CCMP-256, odd)  -> slot 3 (SLOT_B)
+ *   GTK 2 (CCMP-128, even) -> slot 2 (SLOT_A)
+ *   GTK 3 (CCMP-128, odd)  -> slot 3 (SLOT_B)
+ */
+static inline u8 managed_mesh_gtk_idx_to_peer_slot(u8 gtk_idx)
+{
+	return (gtk_idx & BIT(0)) ? MANAGED_MESH_PEER_KEY_SLOT_B
+				  : MANAGED_MESH_PEER_KEY_SLOT_A;
+}
+
+/* Map a BSS GTK index to its fixed pairwise cipher.
+ * GTK 0 and 1 use CCMP-256; GTK 2 and 3 use CCMP-128.
+ */
+static inline u32 managed_mesh_gtk_idx_to_cipher(u8 gtk_idx)
+{
+	return (gtk_idx < MANAGED_MESH_VAP_CCMP_KEY_BASE) ?
+		WLAN_CIPHER_SUITE_CCMP_256 : WLAN_CIPHER_SUITE_CCMP;
+}
+
 /* mac80211 set_key accepts link_id = -1 only for pairwise keys (PTK is per-STA). */
 #define MANAGED_MESH_SET_KEY_DEFAULT_LINK_ID	(-1)
 
@@ -946,6 +968,16 @@ ieee80211_vendor_mesh_get_key(struct wiphy *wiphy,
 			      struct ieee80211_vif *vif,
 			      const struct ieee80211_mesh_getkey_params *params,
 			      struct ieee80211_mesh_key_info *key_info);
+
+void ieee80211_managed_mesh_propagate_gtk_update(struct ieee80211_sub_if_data *sdata,
+						 u8 gtk_idx,
+						 struct key_params *kp,
+						 int link_id);
+
+void ieee80211_managed_mesh_propagate_gtk_delete(struct ieee80211_sub_if_data *sdata,
+						 u8 gtk_idx,
+						 int link_id);
+
 #endif /* CPTCFG_QCN_EXTN_MESH_SUPPORT */
 
 #endif /* CPTCFG_QCN_EXTN */

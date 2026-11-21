@@ -12,6 +12,7 @@
 #include "../ieee80211_i.h"
 #include "../key.h"
 #include "debugfs_gtk.h"
+#include "cmn_extn.h"
 
 /*
  * GTK Key Index Range:
@@ -137,6 +138,7 @@ static ssize_t gtk_set_write(struct file *file, const char __user *user_buf,
 	u8 key_data[WLAN_MAX_KEY_LEN];
 	u32 cipher;
 	int link_id, keyidx, keylen;
+	int gtk_idx_min;
 	int ret;
 	char *p, *keyidx_str, *cipher_str, *key_hex;
 	struct ieee80211_key *key;
@@ -193,9 +195,15 @@ static ssize_t gtk_set_write(struct file *file, const char __user *user_buf,
 	if (kstrtoint(keyidx_str, 10, &keyidx))
 		return -EINVAL;
 
-	if (keyidx < GTK_IDX_MIN || keyidx > GTK_IDX_MAX) {
+#ifdef CPTCFG_QCN_EXTN_MESH_SUPPORT
+	gtk_idx_min = IEEE80211_EXTN_VAP_IS_MESH_MODE(sdata->wdev.vap_submode)
+		      ? 0 : GTK_IDX_MIN;
+#else
+	gtk_idx_min = GTK_IDX_MIN;
+#endif
+	if (keyidx < gtk_idx_min || keyidx > GTK_IDX_MAX) {
 		pr_err("mac80211 gtk_set: keyidx %d out of GTK range [%d,%d]\n",
-		       keyidx, GTK_IDX_MIN, GTK_IDX_MAX);
+		       keyidx, gtk_idx_min, GTK_IDX_MAX);
 		return -EINVAL;
 	}
 
@@ -245,6 +253,15 @@ static ssize_t gtk_set_write(struct file *file, const char __user *user_buf,
 		}
 	}
 
+#ifdef CPTCFG_QCN_EXTN_MESH_SUPPORT
+	if (IEEE80211_EXTN_VAP_IS_MESH_MODE(sdata->wdev.vap_submode) &&
+	    cipher != managed_mesh_gtk_idx_to_cipher((u8)keyidx)) {
+		pr_err("mac80211 gtk_set: GTK index %d requires cipher 0x%08x per managed mesh policy\n",
+		       keyidx, managed_mesh_gtk_idx_to_cipher((u8)keyidx));
+		return -EINVAL;
+	}
+#endif
+
 	/* Decode hex key */
 	key_hex = strim(key_hex);
 	keylen = strlen(key_hex) / 2;
@@ -277,6 +294,19 @@ static ssize_t gtk_set_write(struct file *file, const char __user *user_buf,
 	 */
 	wiphy_lock(sdata->local->hw.wiphy);
 	ret = ieee80211_key_link(key, link, NULL);
+#ifdef CPTCFG_QCN_EXTN_MESH_SUPPORT
+	if (ret == 0) {
+		struct key_params kp = {
+			.key     = key_data,
+			.key_len = keylen,
+			.cipher  = cipher,
+			.mode    = NL80211_KEY_RX_TX,
+		};
+		ieee80211_managed_mesh_propagate_gtk_update(sdata, (u8)keyidx, &kp,
+							    ieee80211_vif_is_mld(&sdata->vif)
+							    ? link->link_id : -1);
+	}
+#endif
 	wiphy_unlock(sdata->local->hw.wiphy);
 
 	printk("mac80211 gtk_set: ieee80211_key_link() ret=%d\n", ret);
@@ -324,7 +354,7 @@ static const struct file_operations gtk_set_ops = {
  *
  * Format for gtk_set: <link_id> <keyidx> <cipher> <key_hex>
  *   - link_id: 0 for non-MLO, 0-14 for MLO
- *   - keyidx: 1-3 (GTK_IDX_MIN to GTK_IDX_MAX)
+ *   - keyidx: 0-3 (GTK_IDX_MIN to GTK_IDX_MAX)
  *   - cipher: ccmp | ccmp-256 | gcmp | gcmp-256
  *   - key_hex: 32 hex digits (16 bytes) or 64 hex digits (32 bytes)
  */

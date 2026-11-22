@@ -11,6 +11,31 @@
 #include <qca_wifi_nss_plugins.h>
 #include <qca_wifi_nss_plugins_ecm.h>
 
+#ifdef QCA_WIFI_NSS_PLUGINS_IPA_FSE
+/*
+ * qca_wifi_nss_plugins_wifi_set_stream_id()
+ *	No-op when IPA FSE owns the datapath; stream_id is not applicable.
+ */
+static inline void qca_wifi_nss_plugins_wifi_set_stream_id(struct ecm_classifier_wifi_metadata *wifi_metadata,
+		struct ath_dp_metadata_param *ath_dp_mdata)
+{
+}
+#else
+/*
+ * qca_wifi_nss_plugins_wifi_set_stream_id()
+ *	If stream_param is valid, extract stream_id and pass it back to ECM
+ *	so it can be forwarded to PPE.
+ */
+static inline void qca_wifi_nss_plugins_wifi_set_stream_id(struct ecm_classifier_wifi_metadata *wifi_metadata,
+		struct ath_dp_metadata_param *ath_dp_mdata)
+{
+	if (ath_dp_mdata->stream_param.valid) {
+		wifi_metadata->wifi_mdata.out_stream_id = (uint16_t)ath_dp_mdata->stream_param.stream_id;
+		wifi_metadata->wifi_mdata.out_stream_id_valid = (uint8_t)ath_dp_mdata->stream_param.valid;
+	}
+}
+#endif
+
 /*
  * qca_wifi_nss_plugins_get_wifi_metadata()
  *	Fill the wifi metadata and call into wlan driver.
@@ -37,14 +62,7 @@ static inline uint32_t qca_wifi_nss_plugins_get_wifi_metadata(struct ecm_classif
 
 	wifi_metadata->wifi_mdata.out_ppe_ds_node_id = ath_dp_mdata.mlo_param.out_ppe_ds_node_id;
 
-	/*
-	 * If stream_param is valid, extract stream_id and pass it back to ECM
-	 * so it can be forwarded to PPE.
-	 */
-	if (ath_dp_mdata.stream_param.valid) {
-		wifi_metadata->wifi_mdata.out_stream_id = (uint16_t)ath_dp_mdata.stream_param.stream_id;
-		wifi_metadata->wifi_mdata.out_stream_id_valid = (uint8_t)ath_dp_mdata.stream_param.valid;
-	}
+	qca_wifi_nss_plugins_wifi_set_stream_id(wifi_metadata, &ath_dp_mdata);
 
 	return skb_mark;
 }

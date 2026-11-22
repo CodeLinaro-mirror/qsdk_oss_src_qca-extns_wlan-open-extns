@@ -16,6 +16,7 @@
 #include "sa_api.h"
 #include "cbs_extn.h"
 #include "extap_extn.h"
+#include "wifi_radar_extn.h"
 
 struct ath12k;
 struct ath12k_base;
@@ -607,6 +608,7 @@ struct ath12k_mcast_key {
 /**
  * struct ath12k_extn - ath12k driver private extensions
  * @esp:  esp extensions structure
+ * @wifi_radar: RCU-protected Wi-Fi Radar state for this radio.
  * @raw_pkt_ctx:   raw packet home/off-channel context.
  * @radio_kobj:    pointer to radio kernel object.
  * @vifs_kobj:     Pointer to vifs kernel object.
@@ -649,6 +651,7 @@ struct ath12k_mcast_key {
  */
 struct ath12k_extn {
 	struct esp_extn esp;
+	struct ath12k_wifi_radar_extn __rcu *wifi_radar;
 	struct ath12k_raw_pkt_ctx raw_pkt_ctx;
 	struct ath12k_monraw_pkt_ctx monraw_pkt_ctx;
 
@@ -1567,6 +1570,8 @@ struct ath12k_base_extn {
 #endif
 	/* Smart Antenna Specific */
 	struct sa_base_extn sa_base;
+	/* Wi-Fi Radar caps from service ready ext2 / caps event */
+	struct ath12k_wifi_radar_soc_caps_extn wr_caps;
 };
 
 void ath12k_mac_hw_allocate_extn(struct ieee80211_hw *hw,

@@ -123,6 +123,11 @@ ath12k_dp_rx_ipa_fse_add_flow_entry(struct ipa_fse_rule *rule)
 	struct rx_flow_info flow_info = { 0 };
 	struct ath12k_base *ab = ath12k_dp_rx_ipa_fse_get_ab();
 
+	if (!ab) {
+		ath12k_ipa_err(NULL, "ab is NULL");
+		return -ENODEV;
+	}
+
 	if(ath12k_cfg_get(ab, ATH12K_INI_DP_IPA_SFE_ENABLE)) {
 		if (!ath12k_fse_enable) {
 			ath12k_ipa_err(NULL, "fse is disabled");
@@ -132,11 +137,6 @@ ath12k_dp_rx_ipa_fse_add_flow_entry(struct ipa_fse_rule *rule)
 		if (!rule) {
 			ath12k_ipa_err(NULL, "rule is NULL");
 			return -EINVAL;
-		}
-
-		if (!ab) {
-			ath12k_ipa_err(NULL, "ab is NULL");
-			return -ENODEV;
 		}
 
 		ath12k_dp_rx_ipa_fse_fill_flow_info(ab, &flow_info, rule,
@@ -166,6 +166,11 @@ ath12k_dp_rx_ipa_fse_del_flow_entry(struct ipa_fse_rule *rule)
 	struct rx_flow_info flow_info = { 0 };
 	struct ath12k_base *ab = ath12k_dp_rx_ipa_fse_get_ab();
 
+	if (!ab) {
+		ath12k_ipa_err(NULL, "ab is NULL");
+		return -ENODEV;
+	}
+
 	if(ath12k_cfg_get(ab, ATH12K_INI_DP_IPA_SFE_ENABLE)) {
 		if (!ath12k_fse_enable) {
 			ath12k_ipa_err(NULL, "fse is disabled");
@@ -175,11 +180,6 @@ ath12k_dp_rx_ipa_fse_del_flow_entry(struct ipa_fse_rule *rule)
 		if (!rule) {
 			ath12k_ipa_err(NULL, "rule is NULL");
 			return -EINVAL;
-		}
-
-		if (!ab) {
-			ath12k_ipa_err(NULL, "ab is NULL");
-			return -ENODEV;
 		}
 
 		ath12k_dp_rx_ipa_fse_fill_flow_info(ab, &flow_info, rule,

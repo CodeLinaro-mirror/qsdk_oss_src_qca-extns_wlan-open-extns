@@ -140,6 +140,7 @@ int ath12k_create_rtt_vdev_extn(struct ath12k *ar, const u8 *sta_mac);
 void ath12k_add_rtt_interface_extn(struct ieee80211_hw *hw,
 				    struct ieee80211_vif *vif);
 void ath12k_destroy_rtt_vdev_extn(struct ath12k *ar);
+void ath12k_rtt_vdev_ssr_cleanup_extn(struct ath12k *ar);
 struct ath12k_link_vif *
 ath12k_get_rtt_vif_by_vdev_id_extn(struct ath12k_base *ab, u32 vdev_id);
 struct wireless_dev *get_pasn_auth_wdev_extn(struct ath12k_link_vif *arvif);

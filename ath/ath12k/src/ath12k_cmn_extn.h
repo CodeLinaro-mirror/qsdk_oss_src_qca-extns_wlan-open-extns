@@ -58,6 +58,8 @@ struct ath12k_srng_dump_filter;
 #define ATH12K_HW_MAX_QUEUES MIN(NR_CPUS, 5)
 #endif
 
+#define ATH12K_SCAN_BLANKING_MODE_INVALID 0xff
+
 struct ath12k_mgmt;
 struct ath12k_mgmt_irq_grp;
 struct mgmt_srng;
@@ -1750,6 +1752,7 @@ void ath12k_mac_setup_radio_iface_comb_extn(
 		struct ieee80211_iface_combination *comb);
 
 void ath12k_mac_setup_extn(struct ath12k *ar);
+void ath12k_restore_scan_blanking_mode_extn(struct ath12k_base *ab);
 
 void ath12k_mac_dfs_violation_recovery_extn(struct ath12k_link_vif *arvif,
 					    struct ieee80211_chanctx_conf *ctx);

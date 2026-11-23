@@ -2265,7 +2265,7 @@ static int ath12k_get_vdev_bcast_rate(struct ath12k_link_vif *arvif, u64 *value)
  */
 static int ath12k_vendor_get_mintxpower(struct ath12k *ar, u64 *value)
 {
-	s32 svalue = (s32)ar->min_tx_power;
+	s32 svalue = ar->min_tx_power;
 
 	if(svalue < S8_MIN || svalue > S8_MAX)
 		return -ERANGE;
@@ -2284,7 +2284,7 @@ static int ath12k_vendor_get_mintxpower(struct ath12k *ar, u64 *value)
  */
 static int ath12k_vendor_get_maxtxpower(struct ath12k *ar, u64 *value)
 {
-	s32 svalue = (s32)ar->max_tx_power;
+	s32 svalue = ar->max_tx_power;
 
 	if(svalue < S8_MIN || svalue > S8_MAX)
 		return -ERANGE;

@@ -15531,7 +15531,7 @@ int ath12k_vendor_get_rropinfo(struct wiphy *wiphy,
 				      struct wireless_dev *wdev,
 				      const void *data, int data_len)
 {
-	struct nlattr **tb;
+	struct nlattr *tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1];
 	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
 	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
 	u8 radio_id;
@@ -15542,53 +15542,41 @@ int ath12k_vendor_get_rropinfo(struct wiphy *wiphy,
 	bool info_available = false;
 	int i;
 	int count = 0;
-	int ret = 0;
-
-	tb = kcalloc(QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1, sizeof(*tb), GFP_KERNEL);
-	if (!tb)
-		return -ENOMEM;
 
 	if (nla_parse(tb, QCA_WLAN_VENDOR_ATTR_CONFIG_MAX, data,
 		      data_len, ath12k_rrop_info_policy, NULL)) {
 		ath12k_err(NULL,
 			   "QCA_WLAN_VENDOR_ATTR_CONFIG_MAX parsing failed");
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 
-	if (!tb[QCA_WLAN_VENDOR_ATTR_CONFIG_RADIO_INDEX]) {
-		ret = -EINVAL;
-		goto out;
-	}
+	if (!tb[QCA_WLAN_VENDOR_ATTR_CONFIG_RADIO_INDEX])
+		return -EINVAL;
 
 	radio_id = nla_get_u8(tb[QCA_WLAN_VENDOR_ATTR_CONFIG_RADIO_INDEX]);
 	if (radio_id >= ah->num_radio) {
 		ath12k_err(NULL, "Invalid radio id %d", radio_id);
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 
 	ar = ath12k_ah_to_ar(ah, radio_id);
 
 	if (!ar) {
 		ath12k_err(NULL, "RROPINFO: failed to resolve ar from wdev\n");
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 
 	skb = cfg80211_vendor_cmd_alloc_reply_skb(wiphy, NLMSG_DEFAULT_SIZE);
 	if (!skb) {
 		ath12k_err(NULL, "RROPINFO: Reply skb alloc failed\n");
-		ret = -ENOMEM;
-		goto out;
+		return -ENOMEM;
 	}
 
 	nla_attr = nla_nest_start(skb, QCA_WLAN_VENDOR_ATTR_RROP_INFO_RTPL);
 	if (!nla_attr) {
 		ath12k_err(NULL, "RROPINFO: nla nest start failed for RTPL info\n");
 		kfree_skb(skb);
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 
 	for (i = 0; i < ATH12K_NUM_CHANS; i++) {
@@ -15605,8 +15593,7 @@ int ath12k_vendor_get_rropinfo(struct wiphy *wiphy,
 		if (!rtplinst_attr) {
 			ath12k_err(NULL, "RROPINFO: nla nest start failed for RTPL instance %d\n", i);
 			kfree_skb(skb);
-			ret = -EINVAL;
-			goto out;
+			return -EINVAL;
 		}
 
 		if (nla_put_u32(skb, QCA_WLAN_VENDOR_ATTR_RTPLINST_PRIMARY_FREQUENCY,
@@ -15617,8 +15604,7 @@ int ath12k_vendor_get_rropinfo(struct wiphy *wiphy,
 				ci->txpower_range)) {
 			ath12k_err(NULL, "RROPINFO: failed to put RTPL instance %d\n", i);
 			kfree_skb(skb);
-			ret = -EINVAL;
-			goto out;
+			return -EINVAL;
 		}
 
 		nla_nest_end(skb, rtplinst_attr);
@@ -15631,15 +15617,11 @@ int ath12k_vendor_get_rropinfo(struct wiphy *wiphy,
 
 	if (!info_available) {
 		kfree_skb(skb);
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 
 	ath12k_dbg(NULL, ATH12K_DBG_CFG, "RROPINFO: reply sent with %d instances\n", count);
-	ret = cfg80211_vendor_cmd_reply(skb);
-out:
-	kfree(tb);
-	return ret;
+	return cfg80211_vendor_cmd_reply(skb);
 }
 
 /**
@@ -18821,11 +18803,11 @@ int ath12k_vendor_mapc_peer_params_extn(struct wiphy *wiphy,
 	struct ath12k *ar;
 	struct ath12k_base *ab;
 	struct ath12k_wmi_peer_mapc_params_arg arg = {};
-	struct nlattr **tb;
+	struct nlattr *tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1];
 	u8 peer_addr[ETH_ALEN];
 	u8 mlo_link_id = 0xff;
 	u32 q2q_apid_to = 0, q2q_apid_from = 0;
-	int ret = 0;
+	int ret;
 	struct ieee80211_sta *sta;
 	struct ath12k_link_sta *arsta;
 
@@ -18839,16 +18821,12 @@ int ath12k_vendor_mapc_peer_params_extn(struct wiphy *wiphy,
 		return -EOPNOTSUPP;
 	}
 
-	tb = kcalloc(QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1, sizeof(*tb), GFP_KERNEL);
-	if (!tb)
-		return -ENOMEM;
-
 	ret = nla_parse(tb, QCA_WLAN_VENDOR_ATTR_CONFIG_MAX,
 			data, data_len,
 			ath12k_mapc_peer_params_policy, NULL);
 	if (ret) {
 		ath12k_err(NULL, "MAPC vendor: failed to parse attrs: %d\n", ret);
-		goto out;
+		return ret;
 	}
 
 	if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MLO_LINK_ID]) {
@@ -18856,29 +18834,26 @@ int ath12k_vendor_mapc_peer_params_extn(struct wiphy *wiphy,
 		if (mlo_link_id >= ATH12K_NUM_MAX_LINKS) {
 			ath12k_err(NULL, "MAPC Q2Q params: invalid link_id %u\n",
 				   mlo_link_id);
-			ret = -EINVAL;
-			goto out;
+			return -EINVAL;
 		}
 	}
 
 	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
-		goto out;
+		return ret;
 
 	ab = ar->ab;
 	if (!test_bit(WMI_TLV_SERVICE_UHR_MAX_CTDMA_AP_PEERS_SUPPORT,
 		      ab->wmi_ab.svc_map)) {
 		ath12k_err(ab, "MAPC vendor: FW Co-TDMA svc bit absent, skipping\n");
-		ret = -EOPNOTSUPP;
-		goto out;
+		return -EOPNOTSUPP;
 	}
 
 	/* Peer MAC is mandatory */
 	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_PEER_MAC]) {
 		ath12k_err(NULL, "MAPC vendor: missing peer MAC\n");
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 	ether_addr_copy(peer_addr,
 			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_PEER_MAC]));
@@ -18899,7 +18874,7 @@ int ath12k_vendor_mapc_peer_params_extn(struct wiphy *wiphy,
 		ath12k_err(ab,
 			   "MAPC vendor: WMI cmd failed for %pM: %d\n",
 			   arg.peer_addr, ret);
-		goto out;
+		return ret;
 	}
 
 	/* Cache Q2Q APID pair for GET_MAPC_PEER_PARAMS. */
@@ -18919,9 +18894,7 @@ int ath12k_vendor_mapc_peer_params_extn(struct wiphy *wiphy,
 	}
 	rcu_read_unlock();
 
-out:
-	kfree(tb);
-	return ret;
+	return 0;
 }
 EXPORT_SYMBOL(ath12k_vendor_mapc_peer_params_extn);
 
@@ -18951,14 +18924,14 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 	struct ath12k *ar;
 	struct ath12k_base *ab;
 	struct ath12k_wmi_peer_mapc_params_arg arg = {};
-	struct nlattr **tb;
+	struct nlattr *tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1];
 	struct nlattr *ctb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_POLICY_MAX + 1];
 	u8 peer_addr[ETH_ALEN];
 	u8 mlo_link_id = 0xff;
 	u32 primary_ac = 0, max_txop = 0, min_txop = 0, nbr_prio = 0;
 	u32 svc_start = 0, svc_interval = 0, svc_end = 0;
 	u32 latency_threshold = 0;
-	int ret = 0;
+	int ret;
 	struct ieee80211_sta *sta;
 	struct ath12k_link_sta *arsta;
 
@@ -18972,16 +18945,12 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 		return -EOPNOTSUPP;
 	}
 
-	tb = kcalloc(QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1, sizeof(*tb), GFP_KERNEL);
-	if (!tb)
-		return -ENOMEM;
-
 	ret = nla_parse(tb, QCA_WLAN_VENDOR_ATTR_CONFIG_MAX,
 			data, data_len,
 			ath12k_mapc_cotdma_txop_policy_attr_policy, NULL);
 	if (ret) {
 		ath12k_err(NULL, "MAPC TXOP policy: attr parse failed: %d\n", ret);
-		goto out;
+		return ret;
 	}
 
 	if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MLO_LINK_ID]) {
@@ -18989,28 +18958,25 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 		if (mlo_link_id >= ATH12K_NUM_MAX_LINKS) {
 			ath12k_err(NULL, "MAPC TXOP policy: invalid link_id %u\n",
 				   mlo_link_id);
-			ret = -EINVAL;
-			goto out;
+			return -EINVAL;
 		}
 	}
 
 	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
-		goto out;
+		return ret;
 
 	ab = ar->ab;
 	if (!test_bit(WMI_TLV_SERVICE_UHR_MAX_CTDMA_AP_PEERS_SUPPORT,
 		      ab->wmi_ab.svc_map)) {
 		ath12k_err(ab, "MAPC TXOP policy: Co-TDMA svc bit absent, skipping\n");
-		ret = -EOPNOTSUPP;
-		goto out;
+		return -EOPNOTSUPP;
 	}
 
 	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_PEER_MAC]) {
 		ath12k_err(NULL, "MAPC TXOP policy: missing peer MAC\n");
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 	ether_addr_copy(peer_addr,
 			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_PEER_MAC]));
@@ -19018,8 +18984,7 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_COTDMA_PARAMS]) {
 		ath12k_err(NULL, "MAPC TXOP policy: missing COTDMA_PARAMS for %pM\n",
 			   peer_addr);
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 
 	ret = nla_parse_nested(ctb, QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_POLICY_MAX,
@@ -19028,7 +18993,7 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 	if (ret) {
 		ath12k_err(NULL, "MAPC TXOP policy: COTDMA_PARAMS parse failed for %pM: %d\n",
 			   peer_addr, ret);
-		goto out;
+		return ret;
 	}
 
 	if (ctb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_PRIMARY_AC])
@@ -19077,7 +19042,7 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 	if (ret) {
 		ath12k_err(ab, "MAPC TXOP policy: WMI cmd failed for %pM: %d\n",
 			   arg.peer_addr, ret);
-		goto out;
+		return ret;
 	}
 
 	/* Cache TXOP policy fields for GET_MAPC_PEER_PARAMS. */
@@ -19104,9 +19069,7 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 	}
 	rcu_read_unlock();
 
-out:
-	kfree(tb);
-	return ret;
+	return 0;
 }
 EXPORT_SYMBOL(ath12k_vendor_mapc_cotdma_txop_policy_extn);
 
@@ -19151,7 +19114,7 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 				     const void *data, int data_len)
 {
 	struct ieee80211_vif *vif = wdev_to_ieee80211_vif(wdev);
-	struct nlattr **tb;
+	struct nlattr *tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1];
 	struct nlattr *etb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_E2E_CONFIG_ENTRY_MAX + 1];
 	struct nlattr *entry_attr;
 	struct ath12k_link_vif *arvif;
@@ -19161,7 +19124,7 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 	struct ieee80211_sta *sta;
 	struct ath12k_link_sta *arsta;
 	u8 parsed = 0;
-	int ret = 0, rem;
+	int ret, rem;
 	u8 mlo_link_id = 0xff;
 
 	if (WARN_ON(!vif))
@@ -19179,15 +19142,11 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 		return -EINVAL;
 	}
 
-	tb = kcalloc(QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1, sizeof(*tb), GFP_KERNEL);
-	if (!tb)
-		return -ENOMEM;
-
 	ret = nla_parse(tb, QCA_WLAN_VENDOR_ATTR_CONFIG_MAX,
 			data, data_len, ath12k_cotdma_e2e_config_policy, NULL);
 	if (ret) {
 		ath12k_err(NULL, "cotdma_e2e: failed to parse top-level attrs: %d", ret);
-		goto out;
+		return ret;
 	}
 
 	if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MLO_LINK_ID]) {
@@ -19195,27 +19154,24 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 		if (mlo_link_id >= ATH12K_NUM_MAX_LINKS) {
 			ath12k_err(NULL, "MAPC GET params: invalid link_id %u\n",
 				   mlo_link_id);
-			ret = -EINVAL;
-			goto out;
+			return -EINVAL;
 		}
 	}
 
 	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_E2E_CONFIG_ENTRY]) {
 		ath12k_err(NULL, "cotdma_e2e: mandatory ENTRY attribute missing");
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 
 	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
-		goto out;
+		return ret;
 
 	if (!test_bit(WMI_TLV_SERVICE_UHR_MAX_CTDMA_AP_PEERS_SUPPORT,
 		      ar->ab->wmi_ab.svc_map)) {
 		ath12k_err(ar->ab, "cotdma_e2e: Co-TDMA svc bit absent\n");
-		ret = -EOPNOTSUPP;
-		goto out;
+		return -EOPNOTSUPP;
 	}
 
 	nla_for_each_nested(entry_attr,
@@ -19227,15 +19183,14 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 				       ath12k_cotdma_e2e_entry_policy, NULL);
 		if (ret) {
 			ath12k_err(NULL, "cotdma_e2e: failed to parse entry: %d", ret);
-			goto out;
+			return ret;
 		}
 
 		if (!etb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_E2E_ENTRY_CONFIG_MODE]   ||
 		    !etb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_E2E_ENTRY_QMID]          ||
 		    !etb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_E2E_ENTRY_PEER_MAC]) {
 			ath12k_err(NULL, "cotdma_e2e: mandatory entry attribute missing");
-			ret = -EINVAL;
-			goto out;
+			return -EINVAL;
 		}
 
 		memset(&entry, 0, sizeof(entry));
@@ -19246,8 +19201,7 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 		if (entry.config_mode > 1) {
 			ath12k_err(NULL, "cotdma_e2e: invalid config_mode %u\n",
 				   entry.config_mode);
-			ret = -EINVAL;
-			goto out;
+			return -EINVAL;
 		}
 
 		entry.qmid = nla_get_u16(
@@ -19287,8 +19241,7 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 					ath12k_err(ar->ab,
 						   "cotdma_e2e: peer %pM cache full, rejecting qmid=%u\n",
 						   entry.mapc_peer_mac, entry.qmid);
-					ret = -ENOSPC;
-					goto out;
+					return -ENOSPC;
 				}
 				spin_unlock_bh(&ar->data_lock);
 			}
@@ -19300,7 +19253,7 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 			ath12k_err(ar->ab,
 				   "cotdma_e2e: WMI cmd failed for %pM qmid=%u: %d\n",
 				   entry.mapc_peer_mac, entry.qmid, ret);
-			goto out;
+			return ret;
 		}
 
 		/* Update per-peer QMID list cache under data_lock */
@@ -19327,9 +19280,7 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 		parsed++;
 	}
 
-out:
-	kfree(tb);
-	return ret;
+	return 0;
 }
 EXPORT_SYMBOL(ath12k_vendor_cotdma_e2e_config_extn);
 
@@ -19349,14 +19300,14 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 	struct ath12k_link_vif *arvif;
 	struct ath12k *ar;
 	struct ath12k_base *ab;
-	struct nlattr **tb;
+	struct nlattr *tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1];
 	u8 peer_addr[ETH_ALEN];
 	u8 mlo_link_id = 0xff;
 	struct sk_buff *reply_skb;
 	struct ath12k_mapc_peer_cache cache = {};
 	struct ieee80211_sta *sta;
 	struct ath12k_link_sta *arsta;
-	int ret = 0;
+	int ret;
 
 	if (WARN_ON(!vif))
 		return -EINVAL;
@@ -19368,16 +19319,12 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 		return -EOPNOTSUPP;
 	}
 
-	tb = kcalloc(QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1, sizeof(*tb), GFP_KERNEL);
-	if (!tb)
-		return -ENOMEM;
-
 	ret = nla_parse(tb, QCA_WLAN_VENDOR_ATTR_CONFIG_MAX,
 			data, data_len,
 			ath12k_mapc_get_peer_params_policy, NULL);
 	if (ret) {
 		ath12k_err(NULL, "MAPC GET PARAMS: attr parse failed: %d\n", ret);
-		goto out;
+		return ret;
 	}
 
 	if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MLO_LINK_ID]) {
@@ -19385,28 +19332,25 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 		if (mlo_link_id >= ATH12K_NUM_MAX_LINKS) {
 			ath12k_err(NULL, "MAPC GET params: invalid link_id %u\n",
 				   mlo_link_id);
-			ret = -EINVAL;
-			goto out;
+			return -EINVAL;
 		}
 	}
 
 	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
-		goto out;
+		return ret;
 	ab = ar->ab;
 
 	if (!test_bit(WMI_TLV_SERVICE_UHR_MAX_CTDMA_AP_PEERS_SUPPORT,
 		      ab->wmi_ab.svc_map)) {
 		ath12k_err(ab, "MAPC GET PARAMS: Co-TDMA svc bit absent\n");
-		ret = -EOPNOTSUPP;
-		goto out;
+		return -EOPNOTSUPP;
 	}
 
 	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC]) {
 		ath12k_err(NULL, "MAPC GET PARAMS: missing peer MAC\n");
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 	ether_addr_copy(peer_addr,
 			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC]));
@@ -19418,8 +19362,7 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 		rcu_read_unlock();
 		ath12k_err(ab, "MAPC GET PARAMS: peer %pM not found\n",
 			   peer_addr);
-		ret = -ENOENT;
-		goto out;
+		return -ENOENT;
 	}
 	arsta = &ath12k_sta_to_ahsta(sta)->deflink;
 	spin_lock_bh(&ar->data_lock);
@@ -19431,10 +19374,8 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 			cache.e2e_entry_count * (nla_total_size(sizeof(u8)) +
 						 nla_total_size(sizeof(u16)) +
 						 nla_total_size(ETH_ALEN) * 2));
-	if (!reply_skb) {
-		ret = -ENOMEM;
-		goto out;
-	}
+	if (!reply_skb)
+		return -ENOMEM;
 
 	if (nla_put(reply_skb, QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC,
 		    ETH_ALEN, peer_addr) ||
@@ -19479,8 +19420,7 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 	    nla_put_u32(reply_skb, QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_MIN_TXOP,
 			cache.min_shared_txop_dur_us)) {
 		kfree_skb(reply_skb);
-		ret = -EMSGSIZE;
-		goto out;
+		return -EMSGSIZE;
 	}
 
 	if (cache.e2e_entry_count > 0) {
@@ -19495,8 +19435,7 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 					QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_E2E_ENTRIES);
 			if (!entry_nest) {
 				kfree_skb(reply_skb);
-				ret = -EMSGSIZE;
-				goto out;
+				return -EMSGSIZE;
 			}
 			if (nla_put_u8(reply_skb,
 				       QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_E2E_ENTRY_CONFIG_MODE,
@@ -19506,8 +19445,7 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 					e->qmid)) {
 				nla_nest_cancel(reply_skb, entry_nest);
 				kfree_skb(reply_skb);
-				ret = -EMSGSIZE;
-				goto out;
+				return -EMSGSIZE;
 			}
 			if (e->bsta_mac_valid &&
 			    nla_put(reply_skb,
@@ -19515,17 +19453,13 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 				    ETH_ALEN, e->bsta_mac)) {
 				nla_nest_cancel(reply_skb, entry_nest);
 				kfree_skb(reply_skb);
-				ret = -EMSGSIZE;
-				goto out;
+				return -EMSGSIZE;
 			}
 			nla_nest_end(reply_skb, entry_nest);
 		}
 	}
 
-	ret = cfg80211_vendor_cmd_reply(reply_skb);
-out:
-	kfree(tb);
-	return ret;
+	return cfg80211_vendor_cmd_reply(reply_skb);
 }
 EXPORT_SYMBOL(ath12k_vendor_mapc_peer_get_params_extn);
 

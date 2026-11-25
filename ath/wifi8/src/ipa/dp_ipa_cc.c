@@ -18,27 +18,44 @@ static u32 ath12k_ipa_cc_read_ipa2tcl_hp(struct ath12k_base *ab)
 				 HAL_TCL_PPE2TCL1_RING_HP);
 }
 
-/* Read TQM2IPA ring HP from the doorbell shadow.
- * TQM DMA-writes an updated HP here on each TX completion.
- * Returns 0 if the doorbell has not been mapped yet.
+/* Read TQM2IPA ring HP from TQM's own register.  The copy TQM writes to
+ * the IPA doorbell is batched (TQM2PPE_RELEASE_RING_MISC_1) and lags.
  */
-static u32 ath12k_ipa_cc_read_tqm2ipa_hp(struct ath12k_ipa *ipa_ctx)
+static u32 ath12k_ipa_cc_read_tqm2ipa_hp(struct ath12k_base *ab)
 {
-	if (!ipa_ctx->ipa_uc_tx_rsc.tx_comp_doorbell_vaddr)
-		return 0;
-	return READ_ONCE(*ipa_ctx->ipa_uc_tx_rsc.tx_comp_doorbell_vaddr);
+	return ath12k_hif_read32(ab,
+				 HAL_SEQ_WCSS_UMAC_TQM_REG +
+				 HAL_TQM2PPE_RELEASE_RING_HP);
 }
 
-/* Ring-pointer delta with wraparound (ring_size is the srng ring_size field). */
-static u32 ath12k_ipa_cc_ring_delta(u32 new_val, u32 old_val, u32 ring_size)
+/* (IPA2TCL index - TQM2IPA index - base) mod ring entries */
+static u32 ath12k_ipa_cc_gap(struct ath12k_ipa_cc *cc, u32 ipa2tcl_hp,
+			     u32 tqm2ipa_hp, u32 base)
 {
-	return (new_val - old_val + ring_size) % ring_size;
+	u32 n = cc->ipa2tcl_ring_size / cc->ipa2tcl_entry_size;
+
+	return (ipa2tcl_hp / cc->ipa2tcl_entry_size + 2 * n -
+		tqm2ipa_hp / cc->tqm2ipa_entry_size - base) % n;
 }
 
-/* Convert a raw srng offset delta to a buffer entry count. */
-static u32 ath12k_ipa_cc_to_entries(u32 raw_delta, u32 entry_size)
+/**
+ * ath12k_ipa_cc_set_base - latch the gap at which WLAN holds no IPA buffer
+ * @ab: ath12k base structure
+ * @tqm2ipa_hp: TQM2IPA HP programmed at doorbell init
+ *
+ * Must be called before IPA can post to IPA2TCL.
+ */
+void ath12k_ipa_cc_set_base(struct ath12k_base *ab, u32 tqm2ipa_hp)
 {
-	return entry_size ? raw_delta / entry_size : 0;
+	struct ath12k_ipa *ipa_ctx = IPA_CTX(ab);
+
+	if (!ipa_ctx || !ipa_ctx->cc.total_tx_bufs)
+		return;
+
+	WRITE_ONCE(ipa_ctx->cc.base,
+		   ath12k_ipa_cc_gap(&ipa_ctx->cc,
+				     ath12k_ipa_cc_read_ipa2tcl_hp(ab),
+				     tqm2ipa_hp, 0));
 }
 
 /**
@@ -46,9 +63,11 @@ static u32 ath12k_ipa_cc_to_entries(u32 raw_delta, u32 entry_size)
  * @ab: ath12k base structure
  *
  * Called from ath12k_wifi8_dp_tx_congestion_recovery_handler() on every
- * 100 ms tick.  Samples IPA2TCL HP and TQM2IPA HP, updates the running
- * in-flight buffer count, and halts or resumes PPE2TCL ring based on
- * the 80% buffer-utilisation threshold.
+ * 100 ms tick.  Both rings have N entries and the TX pool is smaller
+ * than N, so the buffers held by WLAN are exactly
+ * (IPA2TCL idx - TQM2IPA idx - base) mod N, however often the rings
+ * wrapped between ticks.  Halts or resumes PPE2TCL ring based on the
+ * 80% buffer-utilisation threshold.
  *
  * Safe to call in softirq/timer context.
  *
@@ -58,8 +77,6 @@ u32 ath12k_ipa_cc_check(struct ath12k_base *ab)
 {
 	struct ath12k_ipa *ipa_ctx = IPA_CTX(ab);
 	struct ath12k_ipa_cc *cc;
-	u32 ipa2tcl_hp, tqm2ipa_hp;
-	u32 d_sends, d_returns;
 	u32 used;
 	u32 target_drop = 0;
 
@@ -68,54 +85,20 @@ u32 ath12k_ipa_cc_check(struct ath12k_base *ab)
 
 	cc = &ipa_ctx->cc;
 
-	/* Skip until pipes are up and doorbell is mapped */
+	/* Skip until pipes are up and base is latched */
 	if (!atomic_read(&ipa_ctx->ipa_pipes_enabled) ||
-	    !ipa_ctx->ipa_uc_tx_rsc.tx_comp_doorbell_vaddr)
+	    READ_ONCE(ipa_ctx->ipa_first_tx_db_access))
 		return 0;
 
-	ipa2tcl_hp = ath12k_ipa_cc_read_ipa2tcl_hp(ab);
-	tqm2ipa_hp = ath12k_ipa_cc_read_tqm2ipa_hp(ipa_ctx);
+	used = ath12k_ipa_cc_gap(cc, ath12k_ipa_cc_read_ipa2tcl_hp(ab),
+				 ath12k_ipa_cc_read_tqm2ipa_hp(ab),
+				 READ_ONCE(cc->base));
 
-	/* Compute buffer-count deltas since the previous tick */
-	d_sends   = ath12k_ipa_cc_to_entries(
-			ath12k_ipa_cc_ring_delta(ipa2tcl_hp, cc->ipa2tcl_hp_prev,
-						 cc->ipa2tcl_ring_size),
-			cc->ipa2tcl_entry_size);
+	/* More than the pool: bad read (e.g. link down), skip this tick */
+	if (used > cc->total_tx_bufs)
+		return 0;
 
-	d_returns = ath12k_ipa_cc_to_entries(
-			ath12k_ipa_cc_ring_delta(tqm2ipa_hp, cc->tqm2ipa_hp_prev,
-						 cc->tqm2ipa_ring_size),
-			cc->tqm2ipa_entry_size);
-
-	cc->ipa2tcl_hp_prev = ipa2tcl_hp;
-	cc->tqm2ipa_hp_prev = tqm2ipa_hp;
-
-	/*
-	 * Idle detection: if both HPs haven't moved, no traffic is flowing.
-	 * After ATH12K_IPA_CC_IDLE_RESET_TICKS consecutive idle ticks the
-	 * pipeline must be drained — reset inflight to zero to correct any
-	 * accumulated delta drift that would otherwise leave the counter
-	 * stuck above threshold forever.
-	 */
-	if (d_sends == 0 && d_returns == 0) {
-		cc->idle_ticks++;
-		if (cc->idle_ticks >= ATH12K_IPA_CC_IDLE_RESET_TICKS &&
-		    cc->inflight > 0) {
-			ath12k_ipa_dbg(ab,
-				       "IPA CC: idle reset inflight %d->0 after %u ticks",
-				       cc->inflight, cc->idle_ticks);
-			cc->inflight = 0;
-			cc->idle_resets++;
-		}
-	} else {
-		cc->idle_ticks = 0;
-	}
-
-	/* Update running in-flight count; clamp to [0, total] */
-	cc->inflight += (s32)(d_sends - d_returns);
-	cc->inflight  = clamp_t(s32, cc->inflight, 0, (s32)cc->total_tx_bufs);
-
-	used = (u32)cc->inflight;
+	cc->inflight = used;
 
 	if (used > cc->threshold)
 		target_drop = used - cc->threshold;
@@ -198,6 +181,15 @@ void ath12k_ipa_cc_init(struct ath12k_base *ab)
 	tqm2ipa_srng          = &ab->hal.srng_list[dp_wifi8_ipa->tqm2ipa_ring.ring_id];
 	cc->tqm2ipa_entry_size = tqm2ipa_srng->entry_size;
 	cc->tqm2ipa_ring_size  = tqm2ipa_srng->ring_size;
+
+	/* inflight = gap mod N needs equal rings larger than the pool */
+	if (!cc->ipa2tcl_entry_size || !cc->tqm2ipa_entry_size ||
+	    cc->ipa2tcl_ring_size / cc->ipa2tcl_entry_size !=
+	    cc->tqm2ipa_ring_size / cc->tqm2ipa_entry_size ||
+	    total >= cc->ipa2tcl_ring_size / cc->ipa2tcl_entry_size) {
+		ath12k_ipa_warn(ab, "IPA CC disabled: ring/pool size mismatch");
+		return;
+	}
 
 	cc->total_tx_bufs = total;
 	cc->threshold     = total * ATH12K_IPA_CC_BUF_USED_THRESHOLD_PCT / 100;
@@ -296,7 +288,7 @@ ssize_t ath12k_ipa_cc_dump_stats(struct ath12k_base *ab, char *buf, int size)
 
 	/* Read live HP values */
 	ipa2tcl_hp = ath12k_ipa_cc_read_ipa2tcl_hp(ab);
-	tqm2ipa_hp = ath12k_ipa_cc_read_tqm2ipa_hp(ipa_ctx);
+	tqm2ipa_hp = ath12k_ipa_cc_read_tqm2ipa_hp(ab);
 
 	/* Convert ring sizes from bytes to entry counts */
 	ipa2tcl_entries = cc->ipa2tcl_entry_size ?
@@ -325,12 +317,6 @@ ssize_t ath12k_ipa_cc_dump_stats(struct ath12k_base *ab, char *buf, int size)
 	len += scnprintf(buf + len, size - len,
 			 "  recovery_events:         %llu\n",
 			 cc->recovery_events);
-	len += scnprintf(buf + len, size - len,
-			 "  idle_ticks:              %u\n",
-			 cc->idle_ticks);
-	len += scnprintf(buf + len, size - len,
-			 "  idle_resets:             %llu\n",
-			 cc->idle_resets);
 
 	len += scnprintf(buf + len, size - len,
 			 "  IPA2TCL (PPE2TCL) ring:\n");
@@ -343,9 +329,6 @@ ssize_t ath12k_ipa_cc_dump_stats(struct ath12k_base *ab, char *buf, int size)
 	len += scnprintf(buf + len, size - len,
 			 "    hp (live):             0x%08x\n",
 			 ipa2tcl_hp);
-	len += scnprintf(buf + len, size - len,
-			 "    hp (last tick):        0x%08x\n",
-			 cc->ipa2tcl_hp_prev);
 
 	len += scnprintf(buf + len, size - len,
 			 "  TQM2IPA (TQM2PPE) ring:\n");
@@ -355,9 +338,6 @@ ssize_t ath12k_ipa_cc_dump_stats(struct ath12k_base *ab, char *buf, int size)
 	len += scnprintf(buf + len, size - len,
 			 "    hp (live):             0x%08x\n",
 			 tqm2ipa_hp);
-	len += scnprintf(buf + len, size - len,
-			 "    hp (last tick):        0x%08x\n",
-			 cc->tqm2ipa_hp_prev);
 
 	len += scnprintf(buf + len, size - len,
 			 "  pipes_enabled:           %s\n",

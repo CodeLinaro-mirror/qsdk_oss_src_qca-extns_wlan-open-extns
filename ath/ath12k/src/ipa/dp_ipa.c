@@ -2758,10 +2758,14 @@ int ath12k_ipa_wlan_evt(struct ath12k_ipa *ipa_ctx,
 	case WLAN_AP_DISCONNECT:
 		mutex_lock(&ipa_ctx->event_lock);
 		if (is_mlo && ipa_ctx->session_link_mask && link_id < BITS_PER_BYTE) {
-			ipa_ctx->session_link_mask[session_id] &= ~BIT(link_id);
-			if (ipa_ctx->session_link_mask[session_id] != 0) {
-				mutex_unlock(&ipa_ctx->event_lock);
-				return 0;
+			if (!(ipa_ctx->session_link_mask[session_id] & BIT(link_id))) {
+				ipa_ctx->session_link_mask[session_id] = 0;
+			} else {
+				ipa_ctx->session_link_mask[session_id] &= ~BIT(link_id);
+				if (ipa_ctx->session_link_mask[session_id] != 0) {
+					mutex_unlock(&ipa_ctx->event_lock);
+					return 0;
+				}
 			}
 		}
 		if (ath12k_wlan_ipa_uc_is_enabled(ipa_ctx->config)) {

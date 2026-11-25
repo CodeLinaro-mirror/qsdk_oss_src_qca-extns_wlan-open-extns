@@ -331,7 +331,7 @@ static inline int ath12k_vendor_fw_recovery_event(struct wiphy *wiphy,
 						  struct wireless_dev *wdev,
 						  u8 hw_link_id,
 						  u8 radio_idx,
-						  int event_type)
+						  int event_type, u8 recovery_mode)
 {
     return -1;
 }
@@ -781,7 +781,8 @@ int ath12k_vendor_fw_recovery_event(struct wiphy *wiphy,
 				    struct wireless_dev *wdev,
 				    u8 hw_link_id,
 				    u8 radio_idx,
-				    int event_type);
+				    int event_type,
+				    u8 recovery_mode);
 
 void ath12k_vendor_send_event_all_radios(struct ath12k_base *ab, u8 event_flag);
 

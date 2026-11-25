@@ -45,15 +45,39 @@ static void __extap_peer_flag_clear(struct ath12k_dp_peer *peer, void *data)
 int extap_parse_ndisc(struct extap_extn *ee, struct sk_buff *skb,
 		const struct extap_ndisc_opts opts[])
 {
-	struct nd_msg *nm = (struct nd_msg *)skb_transport_header(skb);
+	struct icmp6hdr *icmp6h = (struct icmp6hdr *)skb_transport_header(skb);
 	u8 *tail = skb_tail_pointer(skb);
 	struct nd_opt_hdr *noh;
 	int next_opt = 0;
+	size_t opt_off;
 	u8 *p;
 
 #define NDISC_OPT_SZ sizeof(struct nd_opt_hdr)
 
-	for (p = nm->opt; (p + NDISC_OPT_SZ) < tail; p += next_opt) {
+	/*
+	 * NDP options start at a different offset for each message type.
+	 * Using the NS/NA layout for an RA/RS/Redirect would parse the
+	 * message body as options, so select the base offset by type.
+	 */
+	switch (icmp6h->icmp6_type) {
+	case NDISC_ROUTER_SOLICITATION:
+		opt_off = sizeof(struct rs_msg);
+		break;
+	case NDISC_ROUTER_ADVERTISEMENT:
+		opt_off = sizeof(struct ra_msg);
+		break;
+	case NDISC_NEIGHBOUR_SOLICITATION:
+	case NDISC_NEIGHBOUR_ADVERTISEMENT:
+		opt_off = sizeof(struct nd_msg);
+		break;
+	case NDISC_REDIRECT:
+		opt_off = sizeof(struct rd_msg);
+		break;
+	default:
+		return 0;
+	}
+
+	for (p = (u8 *)icmp6h + opt_off; (p + NDISC_OPT_SZ) < tail; p += next_opt) {
 		int (*proc)(struct extap_extn *, struct sk_buff *, void *);
 		int err = 0;
 		int type;

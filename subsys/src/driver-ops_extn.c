@@ -1330,7 +1330,8 @@ static int ieee80211_mesh_station_param_update(struct ieee80211_sub_if_data *sda
 	mesh_caps = link_conf->bss_conf_extn ?
 		    &link_conf->bss_conf_extn->mesh_bss_caps : NULL;
 
-	mode = ieee80211_mesh_intersect_peer_add_mode_bss_mode(mode, mesh_caps);
+	if (sdata->wdev.vap_submode == IEEE80211_EXTN_VAP_SUBMODE_MESH)
+		mode = ieee80211_mesh_intersect_peer_add_mode_bss_mode(mode, mesh_caps);
 
 	band = link_conf->chanreq.oper.chan->band;
 
@@ -1358,10 +1359,16 @@ static int ieee80211_mesh_station_param_update(struct ieee80211_sub_if_data *sda
 			link_conf->link_id;
 
 	/* Do not pass mld_mac at peer-add: all peers start as HE and upgrade
-	 * to EHT/MLD dynamically via beacon ML-IE + WMI peer reassoc.
+	 * to EHT/MLD dynamically via beacon ML-IE + WMI peer reassoc in case
+	 * of MMESH.
 	 * The MLD MAC from the command is stored in peer->mld.mld_mac for
 	 * beacon intersection */
-	station_params->link_sta_params.mld_mac = NULL;
+	if (sdata->wdev.vap_submode == IEEE80211_EXTN_VAP_SUBMODE_MESH)
+		station_params->link_sta_params.mld_mac = NULL;
+	else
+		station_params->link_sta_params.mld_mac =
+			is_zero_ether_addr(mesh_params->peer_mld_mac) ?
+			NULL : mesh_params->peer_mld_mac;
 
 	station_params->link_sta_params.link_mac =
 			mesh_params->peers[0].peer_link_mac;

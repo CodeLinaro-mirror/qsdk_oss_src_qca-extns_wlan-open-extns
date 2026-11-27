@@ -519,6 +519,8 @@ void ath12k_dp_ipa_plugin_deregister_ops_extn(struct ath12k_base *ab);
 void ath12k_dp_ipa_detach(struct ath12k_base *ab);
 void ath12k_ipa_update_ipa_config(struct ath12k_base *ab);
 
+extern struct mutex g_ipa_teardown_lock;
+
 int ath12k_dp_ipa_pci_smmu_fault_handler(struct iommu_domain *domain,
 					 struct device *dev, unsigned long iova,
 					 int flags, void *handler_token);
@@ -1702,8 +1704,11 @@ static inline u16
 ath12k_dp_ipa_arch_op_get_session_id(struct ath12k_ipa *ipa_ctx,
 			     struct ath12k_link_vif *arvif)
 {
-	if (ipa_ctx->arch_ops && ipa_ctx->arch_ops->ipa_get_session_id)
-		return ipa_ctx->arch_ops->ipa_get_session_id(arvif);
+	/* Pairs with WRITE_ONCE() in deregister */
+	struct ath12k_ipa_arch_ops *arch_ops = READ_ONCE(ipa_ctx->arch_ops);
+
+	if (arch_ops && arch_ops->ipa_get_session_id)
+		return arch_ops->ipa_get_session_id(arvif);
 
 	return arvif->vdev_id;
 }

@@ -11,6 +11,7 @@
 #include "../mac.h"
 #include "../wmi.h"
 #include "../debug.h"
+#include "../ranging.h"
 #include "ath12k_cmn_extn.h"
 #include "ranging_extn.h"
 
@@ -1730,6 +1731,30 @@ void ath12k_destroy_rtt_vdev_extn(struct ath12k *ar)
         ar->ar_extn.rtt_vif = NULL;
 }
 EXPORT_SYMBOL(ath12k_destroy_rtt_vdev_extn);
+
+void ath12k_rtt_vdev_ssr_cleanup_extn(struct ath12k *ar)
+{
+        struct ath12k_link_vif *arvif = ar->ar_extn.rtt_vif;
+
+        if (!arvif)
+                return;
+
+        ath12k_rtt_deinit_link_vif_ssr(arvif);
+
+        if (arvif->is_created) {
+                spin_lock_bh(&ar->data_lock);
+                ar->created_vdev_map &= ~(1LL << arvif->vdev_id);
+                spin_unlock_bh(&ar->data_lock);
+        }
+
+        ath12k_info(ar->ab,
+                   "[radio_idx:%u] rtt_vdev ssr cleanup: vdev_id=%u\n",
+                   ar->radio_idx, arvif->vdev_id);
+
+        kfree(arvif);
+        ar->ar_extn.rtt_vif = NULL;
+}
+EXPORT_SYMBOL(ath12k_rtt_vdev_ssr_cleanup_extn);
 
 /*
  * ath12k_get_rtt_vif_by_vdev_id_extn - find the rtt_vif matching a vdev_id.

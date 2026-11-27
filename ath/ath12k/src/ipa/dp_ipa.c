@@ -13,6 +13,7 @@
 #include "dp_ipa_stats.h"
 #endif
 #include <linux/ipa_wdi3.h>
+#include <net/page_pool/helpers.h>
 #include "../ini.h"
 
 /* global control for IPA status */
@@ -1872,6 +1873,178 @@ void ath12k_dp_ipa_plugin_deregister_ops_extn(struct ath12k_base *ab)
 }
 EXPORT_SYMBOL(ath12k_dp_ipa_plugin_deregister_ops_extn);
 
+/* ath12k_dp_rx_bufs_replenish() does skb_reserve(skb, -NET_SKB_PAD) on the
+ * 1664 B recycler profile, and a page_pool head has no room in front of it.
+ */
+#if defined(CONFIG_SKB_RECYCLE_SIZE) && (CONFIG_SKB_RECYCLE_SIZE == 1664)
+#define ATH12K_DP_IPA_RX_PP_SUPPORTED	false
+
+/* page_pool is not used on this profile; DP_RX_BUFFER_SIZE is runtime here */
+static u32 ath12k_dp_ipa_rx_pool_frag_size(void)
+{
+	return 0;
+}
+#else
+#define ATH12K_DP_IPA_RX_PP_SUPPORTED	true
+
+/**
+ * ath12k_dp_ipa_rx_pool_frag_size() - page_pool fragment size for SFE RX
+ *
+ * Each fragment holds one HW RX buffer (DP_RX_BUFFER_SIZE) followed by the
+ * skb_shared_info that build_skb() places at its tail.  dp_cmn.h selects
+ * the fragment from CONFIG_MAX_SKB_FRAGS: 2 KB (HW buffer 1728 B) when it
+ * is 17, 4 KB (HW buffer 2048 B) above that.
+ *
+ * The BUILD_BUG_ONs catch a dp_cmn.h config that would break this layout:
+ * - DP_RX_BUFFER_SIZE must be cache-line aligned, so DMA cache maintenance
+ *   of one buffer never touches its shinfo or the next buffer in the page.
+ * - HW buffer + shinfo must fit in the fragment, otherwise RXDMA would
+ *   overwrite the shinfo or the neighbouring fragment.
+ *
+ * Return: fragment size in bytes.
+ */
+static u32 ath12k_dp_ipa_rx_pool_frag_size(void)
+{
+	BUILD_BUG_ON(DP_RX_BUFFER_SIZE % SMP_CACHE_BYTES);
+	BUILD_BUG_ON(SKB_DATA_ALIGN(DP_RX_BUFFER_SIZE) +
+		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) >
+		     DP_RX_PP_FRAG_SIZE);
+	return DP_RX_PP_FRAG_SIZE;
+}
+#endif
+
+/**
+ * ath12k_dp_ipa_rx_pool_create() - Create the SFE RX page_pool for @dp
+ * @dp: DP context of the CUMAC chip
+ *
+ * Called from ath12k_wifi8_dp_umac_alloc(), after ath12k_dp_cc_rx_alloc()
+ * and before the initial RX fill, so partner chips never get a pool.
+ *
+ * dp_gro_rx_buf_enable is read once here; toggling it needs a driver reload.
+ *
+ * Return: 0 if the pool was created or is disabled, -errno otherwise.
+ */
+int ath12k_dp_ipa_rx_pool_create(struct ath12k_dp *dp)
+{
+	struct ath12k_base *ab = dp->ab;
+	u32 frag_size = ath12k_dp_ipa_rx_pool_frag_size();
+	struct page_pool_params pp_params = {
+		.order     = 0,
+		.pool_size = ATH12K_DP_IPA_RX_PP_POOL_SIZE,
+		.nid       = dev_to_node(dp->dev),
+		.dev       = dp->dev,
+		.dma_dir   = DMA_FROM_DEVICE,
+	};
+	struct ath12k_dp_ipa_rx_pool *rx_pool;
+	struct page_pool *pool;
+
+	dp->ipa_rx_pool = NULL;
+
+	if (!ATH12K_DP_IPA_RX_PP_SUPPORTED ||
+	    !ath12k_cfg_get(ab, ATH12K_INI_DP_GRO_RX_BUF_ENABLE))
+		return 0;
+
+	if (frag_size > PAGE_SIZE) {
+		ath12k_warn(ab, "RX page_pool disabled: frag %u > PAGE_SIZE\n",
+			    frag_size);
+		return 0;
+	}
+
+	rx_pool = kzalloc(sizeof(*rx_pool), GFP_KERNEL);
+	if (!rx_pool)
+		return -ENOMEM;
+
+	pool = page_pool_create(&pp_params);
+	if (IS_ERR(pool)) {
+		ath12k_err(ab, "RX page_pool create failed: %ld\n",
+			   PTR_ERR(pool));
+		kfree(rx_pool);
+		return PTR_ERR(pool);
+	}
+
+	rx_pool->pool = pool;
+	rx_pool->frag_size = frag_size;
+	spin_lock_init(&rx_pool->lock);
+	dp->ipa_rx_pool = rx_pool;
+
+	ath12k_dbg(ab, ATH12K_DBG_DP_RX,
+		   "RX page_pool: frag %u buf %u pool_size %u\n",
+		   frag_size, (u32)DP_RX_BUFFER_SIZE,
+		   ATH12K_DP_IPA_RX_PP_POOL_SIZE);
+	return 0;
+}
+EXPORT_SYMBOL(ath12k_dp_ipa_rx_pool_create);
+
+/**
+ * ath12k_dp_ipa_rx_pool_destroy() - Destroy the SFE RX page_pool of @dp
+ * @dp: DP context
+ *
+ * Must run after ath12k_dp_cc_rx_free() has released every RX skb.  Pages
+ * still held by the stack are returned to the page allocator by page_pool's
+ * deferred release.  Safe to call when no pool was created.
+ */
+void ath12k_dp_ipa_rx_pool_destroy(struct ath12k_dp *dp)
+{
+	struct ath12k_dp_ipa_rx_pool *rx_pool = dp->ipa_rx_pool;
+
+	if (!rx_pool)
+		return;
+
+	dp->ipa_rx_pool = NULL;
+	page_pool_destroy(rx_pool->pool);
+	kfree(rx_pool);
+}
+EXPORT_SYMBOL(ath12k_dp_ipa_rx_pool_destroy);
+
+/**
+ * ath12k_dp_ipa_rx_pool_alloc_skb() - Allocate an SFE RX skb from the pool
+ * @dp: DP context with a non-NULL ipa_rx_pool
+ *
+ * build_skb() on a page_pool fragment gives skb->head_frag = 1, so GRO merges
+ * the head into nr_frags instead of chaining frag_list, and the egress device
+ * does not have to GSO re-segment the aggregate.
+ *
+ * There is no skb_reserve(): RXDMA writes from skb->head.  The RX TLV
+ * (hal_desc_sz >= 128 B) is pulled later and becomes headroom, which exceeds
+ * NET_SKB_PAD.  skb_mark_for_recycle() returns the fragment to the pool on
+ * kfree_skb().  Fragment reference counting is built into page_pool on this
+ * kernel (PP_FLAG_PAGE_FRAG no longer exists).
+ *
+ * There is no legacy fallback on failure: page_pool already falls back to
+ * the page allocator, so NULL means real memory pressure and the caller
+ * retries on the next replenish.
+ *
+ * Return: skb or NULL.
+ */
+struct sk_buff *ath12k_dp_ipa_rx_pool_alloc_skb(struct ath12k_dp *dp)
+{
+	struct ath12k_dp_ipa_rx_pool *rx_pool = dp->ipa_rx_pool;
+	u32 frag_size = rx_pool->frag_size;
+	struct sk_buff *skb = NULL;
+	unsigned int offset;
+	struct page *page;
+
+	spin_lock_bh(&rx_pool->lock);
+	page = page_pool_dev_alloc_frag(rx_pool->pool, &offset, frag_size);
+	if (likely(page)) {
+		skb = build_skb(page_address(page) + offset, frag_size);
+		if (unlikely(!skb))
+			page_pool_put_full_page(rx_pool->pool, page, false);
+	}
+	if (likely(skb))
+		rx_pool->alloc_ok++;
+	else
+		rx_pool->alloc_fail++;
+	spin_unlock_bh(&rx_pool->lock);
+
+	if (unlikely(!skb))
+		return NULL;
+
+	skb_mark_for_recycle(skb);
+	return skb;
+}
+EXPORT_SYMBOL(ath12k_dp_ipa_rx_pool_alloc_skb);
+
 /* SMMU support for SDX */
 int ath12k_dp_ipa_pci_smmu_fault_handler(struct iommu_domain *domain,
 					 struct device *dev, unsigned long iova,
@@ -2419,6 +2592,12 @@ int wlan_ipa_setup_iface(struct ath12k_ipa *ipa_ctx,
 			}
 			if (ipa_ctx->offload_gso_max_size)
 				ndev->gso_max_size = ipa_ctx->offload_gso_max_size;
+
+			/* Let GRO build superframes close to the IPA ULSO limit
+			 * so the egress device does not GSO re-segment them.
+			 */
+			WRITE_ONCE(ndev->gro_max_size, ATH12K_IPA_GRO_MAX_SIZE);
+			WRITE_ONCE(ndev->gro_ipv4_max_size, ATH12K_IPA_GRO_MAX_SIZE);
 
 			dev_put(ndev);
 		} else {

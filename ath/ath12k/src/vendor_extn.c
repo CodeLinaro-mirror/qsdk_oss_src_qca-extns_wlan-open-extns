@@ -6466,7 +6466,6 @@ static int ath12k_vendor_set_radio_params(struct wiphy *wiphy,
 {
         int ret = -1;
 	u16 rx_ack_timeout = (value & 0xFFFF);
-	u16 pre_rx_ack_timeout = (value >> 16);
 	enum nl80211_band band;
 
         switch (param) {
@@ -7240,10 +7239,7 @@ static int ath12k_vendor_set_radio_params(struct wiphy *wiphy,
 #define MAX_TX_ACK_TIMEOUT 0xFF
                 if (rx_ack_timeout >= MIN_TX_ACK_TIMEOUT &&
                                 rx_ack_timeout <= (MAX_TX_ACK_TIMEOUT)) {
-                        if (pre_rx_ack_timeout < MIN_TX_ACK_TIMEOUT ||
-                                        pre_rx_ack_timeout > MAX_TX_ACK_TIMEOUT)
-                                pre_rx_ack_timeout = rx_ack_timeout - 20;
-                        value = (rx_ack_timeout | (pre_rx_ack_timeout << 16));
+                        value = rx_ack_timeout;
                         ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_ACK_TIMEOUT,
                                         value, ar->pdev->pdev_id);
                         if (!ret) {

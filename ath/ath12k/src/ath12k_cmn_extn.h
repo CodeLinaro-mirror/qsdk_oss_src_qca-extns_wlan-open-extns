@@ -68,6 +68,7 @@ struct ath12k_peer_cap_info_extn {
 	u8 higher_vhtmcs_supp;
 	u32 he_cap_info_internal;
 	bool qcn_node;
+	bool multi_ap_mesh_node;
 	u16 board_id;
 };
 
@@ -487,6 +488,8 @@ struct ath12k_link_sta_extn {
 	struct sa_sta_extn sa_sta;
 	/* True when the peer advertised a valid QCN vendor IE. */
 	bool qcn_node;
+	/* AP-side Multi-AP backhaul STA marker from the association request. */
+	bool multi_ap_mesh_node;
 	/* Board ID from QCN IE attr 0x10 (2-byte LE PCI device ID); 0 if absent. */
 	u16 board_id;
 	u8 higher_vhtmcs_supp;

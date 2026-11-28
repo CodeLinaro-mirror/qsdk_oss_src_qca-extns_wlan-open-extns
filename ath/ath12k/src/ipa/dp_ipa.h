@@ -810,7 +810,6 @@ typedef struct shared_mem {
 
 /* IPA TX congestion control thresholds and timing */
 #define ATH12K_IPA_CC_BUF_USED_THRESHOLD_PCT   80
-#define ATH12K_IPA_CC_IDLE_RESET_TICKS         50  /* 5 seconds at 100ms */
 
 /**
  * struct ath12k_ipa_cc - IPA TX congestion control state
@@ -821,14 +820,11 @@ typedef struct shared_mem {
  * @tqm2ipa_ring_size:  TQM2IPA srng ring_size
  * @total_tx_bufs:      alloc_tx_buf_cnt at init time
  * @threshold:          inflight count at which PPE2TCL is halted (80% of total)
- * @ipa2tcl_hp_prev:    last sampled IPA2TCL HP
- * @tqm2ipa_hp_prev:    last sampled TQM2IPA HP
- * @inflight:           running in-flight buffer count
- * @idle_ticks:         consecutive ticks with no HP movement
+ * @base:               IPA2TCL - TQM2IPA index gap when WLAN holds no buffer
+ * @inflight:           IPA TX buffers currently held by WLAN
  * @congested:          1 when PPE2TCL is halted
  * @congestion_events:  total congestion-start events
  * @recovery_events:    total recovery events
- * @idle_resets:        total idle-detection resets of inflight counter
  */
 struct ath12k_ipa_cc {
 	u32  ipa2tcl_ring_id;
@@ -838,14 +834,11 @@ struct ath12k_ipa_cc {
 	u32  tqm2ipa_ring_size;
 	u32  total_tx_bufs;
 	u32  threshold;
-	u32  ipa2tcl_hp_prev;
-	u32  tqm2ipa_hp_prev;
+	u32  base;
 	s32  inflight;
-	u32  idle_ticks;
 	atomic_t congested;
 	u64  congestion_events;
 	u64  recovery_events;
-	u64  idle_resets;
 };
 
 /* IPA uC datapath offload Wlan Tx resources */

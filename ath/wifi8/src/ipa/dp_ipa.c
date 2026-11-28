@@ -551,6 +551,9 @@ static void ath12k_wifi8_dp_ipa_tx_comp_ring_init_hp(struct ath12k_ipa *ipa_ctx)
 	       ath12k_hif_read32(ab, HAL_SEQ_WCSS_UMAC_TQM_REG +
 				 HAL_TQM2PPE_RELEASE_RING_HP));
 
+	/* IPA owns every TX buffer here, before the doorbell below */
+	ath12k_ipa_cc_set_base(ab, cached_hp);
+
 	/* Update HP via hp_addr (now remapped to IPA doorbell) with cached HP.
 	 * This gives IPA the initial HP so it starts consuming the pre-seeded
 	 * TX buffer entries.

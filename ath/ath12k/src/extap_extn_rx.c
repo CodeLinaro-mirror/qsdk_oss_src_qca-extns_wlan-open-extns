@@ -29,9 +29,6 @@
 
 #ifdef CPTCFG_QCN_EXTN
 
-#define DHCP_REPLY		2
-#define DHCP_SERVER_PORT	67
-#define DHCP_MAGIC_COOKIE	0x63825363
 #define IPV6_OFFSET		(ETH_HLEN + sizeof(struct ipv6hdr))
 #define ICMPV6_OFFSET		(IPV6_OFFSET)
 
@@ -162,44 +159,6 @@ static int __proc_ipv4_arp_rx(struct extap_extn *ee, struct sk_buff *skb)
 }
 
 /**
- * __proc_ipv4_dhcp_rx() - DHCP Offer/Ack RX handler
- * @ee: per-VAP ExtAP context
- * @skb: inbound DHCP frame
- *
- * Seeds IP->MAC from yiaddr/chaddr and rewrites Ethernet DMAC.
- * Validates DHCP magic cookie before seeding to prevent table poisoning.
- */
-static int __proc_ipv4_dhcp_rx(struct extap_extn *ee, struct sk_buff *skb)
-{
-	struct extap_dhcp_hdr *dhcph;
-	struct mac_hash_key k;
-	u8 skip_proc = 0;
-	u32 hdr_offset;
-
-	/* DHPC/BOOTP header starts after UDP header from transport header */
-	hdr_offset = skb_transport_offset(skb) + sizeof(struct udphdr);
-	dhcph = (struct extap_dhcp_hdr *)(skb->data + hdr_offset);
-
-	skip_proc += !dhcph->yiaddr;
-	skip_proc += (dhcph->op != DHCP_REPLY);
-	skip_proc += is_zero_ether_addr(dhcph->chaddr);
-	if (skip_proc)
-		return -EINVAL;
-
-	/* Validate DHCP magic cookie before seeding the table */
-	if (ntohl(dhcph->cookie) != DHCP_MAGIC_COOKIE)
-		return -EBADMSG;
-
-	k.is_v6 = false;
-	k.ip.v4.s_addr = dhcph->yiaddr;
-	ether_addr_copy(k.mac_addr, dhcph->chaddr);
-	mac_db_entry_add(extap_get_db(ee), k.mac_addr, &k);
-
-	ether_addr_copy(eth_hdr(skb)->h_dest, dhcph->chaddr);
-	return 0;
-}
-
-/**
  * __proc_ipv4_mcast_rx() - IPv4 multicast RX handler (first packet for group)
  * @ee: per-VAP ExtAP context
  * @skb: inbound IPv4 multicast frame
@@ -273,8 +232,9 @@ static void __proc_ipv6_mcast_rx(struct extap_extn *ee, struct sk_buff *skb)
  * @db: per-VAP IP-MAC table
  * @skb: inbound IPv4 frame
  *
- * Handles DHCP before the broadcast guard (daddr may be 255.255.255.255).
- * Rewrites DMAC for unicast; seeds multicast MAC on first miss.
+ * Rewrites DMAC for unicast using the dest-IP lookup; seeds multicast MAC
+ * on first miss. Broadcast frames (incl. broadcast DHCP replies) are passed
+ * through unchanged so the bridge floods them to downstream clients.
  */
 static int __proc_ipv4_rx(struct extap_extn *ee, struct sk_buff *skb)
 {
@@ -289,16 +249,6 @@ static int __proc_ipv4_rx(struct extap_extn *ee, struct sk_buff *skb)
 	if (unlikely(ipv4_is_multicast(iph->daddr))) {
 		__proc_ipv4_mcast_rx(ee, skb);
 		return 0;
-	}
-
-	/*
-	 * Packet is received from WLAN, it will have all the headers linearized
-	 * in the first SKB segment
-	 */
-	if (iph->protocol == IPPROTO_UDP) {
-		/* source port 67 = server reply */
-		if (unlikely(ntohs(udp_hdr(skb)->source) == DHCP_SERVER_PORT))
-			return __proc_ipv4_dhcp_rx(ee, skb);
 	}
 
 	/* Skip processing local broadcast packets */

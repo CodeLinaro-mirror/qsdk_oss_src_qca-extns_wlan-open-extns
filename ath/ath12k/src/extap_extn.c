@@ -282,8 +282,12 @@ int ath12k_extap_init(struct ath12k_vif *ahvif, u16 max_clients)
 	struct extap_extn *ee = &dp_extn->extap;
 	struct mac_db *db;
 
-	if (rcu_access_pointer(ee->db))
-		return -EEXIST;
+	/* Existing context: refresh stale state */
+	db = rcu_dereference_protected(ee->db, true);
+	if (db) {
+		mac_db_entry_flush(db);
+		goto setup;
+	}
 
 	db = mac_db_alloc_ref(max_clients);
 	if (!db)
@@ -300,9 +304,10 @@ int ath12k_extap_init(struct ath12k_vif *ahvif, u16 max_clients)
 
 	ee->ab = ath12k_ah_to_ar(ahvif->ah, 0)->ab;
 
-	ether_addr_copy(ee->my_mac, ahvif->vif->addr);
-
 	rcu_assign_pointer(ee->db, db);
+
+setup:
+	ether_addr_copy(ee->my_mac, ahvif->vif->addr);
 
 	ahvif->dp_vif.dp_features |= DP_FEATURE_EXTAP;
 

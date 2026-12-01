@@ -2699,6 +2699,9 @@ static int ath12k_vendor_chan144_apply(struct ath12k *ar, u8 enable)
 	if (!chan)
 		return -ENODATA;
 
+	/* Channel 144 restrictions must also survive regulatory reapplication
+	 * and shared-band recomputation, so retain them in orig_flags.
+	 */
 	old_flags = chan->flags;
 	if (!enable) {
 		chan->flags |= IEEE80211_CHAN_DISABLED;
@@ -6320,14 +6323,14 @@ static void ath12k_blockdfs_apply_channels(struct ath12k *ar)
 }
 
 /**
- * ath12k_blockdfs_copy_regd - Duplicate a regdomain for blockdfslist mutation
+ * ath12k_vendor_copy_regd - Duplicate a regulatory domain
  * @src:    source regdomain (caller holds the appropriate lock/rcu)
  * @flags:  GFP flags for the allocation
  *
  * Returns a kmemdup'd copy of @src, or NULL on allocation failure.
  */
 static struct ieee80211_regdomain *
-ath12k_blockdfs_copy_regd(const struct ieee80211_regdomain *src, gfp_t flags)
+ath12k_vendor_copy_regd(const struct ieee80211_regdomain *src, gfp_t flags)
 {
 	int regd_len = sizeof(*src) +
 		       src->n_reg_rules * sizeof(struct ieee80211_reg_rule);
@@ -6367,10 +6370,10 @@ static int ath12k_block_dfs_channels(struct ath12k *ar)
 			spin_unlock_bh(&ar->ab->base_lock);
 			return -EINVAL;
 		}
-		regd_copy = ath12k_blockdfs_copy_regd(src_regd, GFP_ATOMIC);
+		regd_copy = ath12k_vendor_copy_regd(src_regd, GFP_ATOMIC);
 		spin_unlock_bh(&ar->ab->base_lock);
 	} else {
-		regd_copy = ath12k_blockdfs_copy_regd(src_regd, GFP_ATOMIC);
+		regd_copy = ath12k_vendor_copy_regd(src_regd, GFP_ATOMIC);
 		rcu_read_unlock();
 	}
 
@@ -6409,7 +6412,7 @@ static int ath12k_unblock_dfs_channels(struct ath12k *ar)
 		spin_unlock_bh(&ar->ab->base_lock);
 		return -EINVAL;
 	}
-	regd_copy = ath12k_blockdfs_copy_regd(src_regd, GFP_ATOMIC);
+	regd_copy = ath12k_vendor_copy_regd(src_regd, GFP_ATOMIC);
 	spin_unlock_bh(&ar->ab->base_lock);
 
 	if (!regd_copy)
@@ -17461,6 +17464,19 @@ static void ath12k_vendor_set_chan_disable_state_extn(
 	if (!chan)
 		return;
 
+	/* Reset CAC readiness only when this channel changes state. Preserve
+	 * radar NOL state and leave all other channels untouched.
+	 */
+	if (!!(chan->flags & IEEE80211_CHAN_DISABLED) != is_disable &&
+	    ath12k_is_chan_dfs_and_not_in_NOL(chan)) {
+		chan->dfs_state = NL80211_DFS_USABLE;
+		chan->dfs_state_entered = jiffies;
+		chan->beacon_found = false;
+	}
+
+	/* Shared-band recomputation honors orig_flags for explicit channel
+	 * restrictions; updating only flags would let the notifier undo them.
+	 */
 	if (is_disable) {
 		chan->flags |= IEEE80211_CHAN_DISABLED;
 		chan->orig_flags |= IEEE80211_CHAN_DISABLED;
@@ -17589,6 +17605,8 @@ ath12k_vendor_disable_opclass_chans_handler_extn(struct wiphy *wiphy,
 						 struct nlattr **tb,
 						 u8 opclass)
 {
+	const struct ieee80211_regdomain *regd;
+	struct ieee80211_regdomain *regd_copy = NULL;
 	u8 num_op = 0;
 	u8 *op_lst = NULL, *chansize = NULL, **chan_lst = NULL;
 	u8 disable = 0;
@@ -17622,6 +17640,21 @@ ath12k_vendor_disable_opclass_chans_handler_extn(struct wiphy *wiphy,
 		return ret_val;
 	}
 
+	/* Copy the RCU-protected domain without sleeping in the read section. */
+	rcu_read_lock();
+	regd = get_wiphy_regdom(wiphy);
+	if (regd)
+		regd_copy = ath12k_vendor_copy_regd(regd, GFP_ATOMIC);
+	rcu_read_unlock();
+	if (!regd) {
+		ret_val = -EINVAL;
+		goto clean;
+	}
+	if (!regd_copy) {
+		ret_val = -ENOMEM;
+		goto clean;
+	}
+
 	for (i = 0; i < user_chan_count; i++) {
 		ret_val = ath12k_vendor_is_valid_opclass_chan_extn(opclass,
 								   user_chan_list[i],
@@ -17646,13 +17679,18 @@ ath12k_vendor_disable_opclass_chans_handler_extn(struct wiphy *wiphy,
 	ath12k_dbg(NULL, ATH12K_DBG_REG,
 		   "opclass %u channels updated count=%zu disable=%u",
 		   opclass, user_chan_count, disable);
-	/* Re-notify current regulatory state so userspace refreshes
-	 * channel list caches through normal REG_CHANGE handling.
+	/* The rules are unchanged, but regulatory_update_wiphy_regd() also
+	 * schedules active-channel legality checks. Notification alone does
+	 * not do that. Install the copy without rebuilding channel tables or
+	 * resetting sibling radios' DFS/CAC state, then notify the update.
 	 */
-	ath12k_vendor_notify_reg_change_extn(wiphy, "REG_PARAMS");
+	regulatory_update_wiphy_regd(wiphy, regd_copy);
+	regd_copy = NULL; /* Ownership transferred to the wiphy. */
+	ath12k_vendor_notify_chan_update(wiphy);
 	ret_val = 0;
 
 clean:
+	kfree(regd_copy);
 	ath12k_free_opclasses_and_channels(num_op, op_lst,
 					   chansize, chan_lst);
 	return ret_val;

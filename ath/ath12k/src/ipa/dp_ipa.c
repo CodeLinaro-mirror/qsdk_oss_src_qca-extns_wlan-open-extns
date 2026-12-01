@@ -13,6 +13,7 @@
 #include "dp_ipa_stats.h"
 #endif
 #include <linux/ipa_wdi3.h>
+#include <net/page_pool/helpers.h>
 #include "../ini.h"
 
 /* global control for IPA status */
@@ -21,6 +22,10 @@ atomic_t g_instances_added = ATOMIC_INIT(0);
 static bool g_ipa_is_ready;
 static struct ath12k_ipa_config *g_ipa_config;
 static DEFINE_MUTEX(g_ipa_config_lock);
+
+/* Serializes ipa_ctx teardown against the IPA event workqueue */
+DEFINE_MUTEX(g_ipa_teardown_lock);
+EXPORT_SYMBOL(g_ipa_teardown_lock);
 
 struct wmi_ipa_offload_enable_disable_cmd {
 	__le32 tlv_header;
@@ -112,34 +117,48 @@ bool dp_ipa_enable(void)
 }
 EXPORT_SYMBOL(dp_ipa_enable);
 
+/**
+ * ath12k_dp_ipa_attach() - Allocate IPA_CTX(ab), or reuse an existing one
+ * @ab: ath12k base
+ *
+ * Return: 0 if newly allocated, 1 if already present (e.g. shared wifi8
+ * ctx, not owned by the caller), negative errno on failure.
+ */
 int ath12k_dp_ipa_attach(struct ath12k_base *ab)
 {
-	if (IPA_CTX(ab))
-		return 0;
+	struct ath12k_ipa *ipa_ctx;
 
-	IPA_CTX(ab) = kzalloc(sizeof(struct ath12k_ipa), GFP_KERNEL);
+	if (IPA_CTX(ab)) {
+		ath12k_info(ab, "IPA_CTX already allocated, skipping re-alloc");
+		return 1;
+	}
 
-	if (!IPA_CTX(ab)) {
+	ipa_ctx = kzalloc(sizeof(*ipa_ctx), GFP_KERNEL);
+	if (!ipa_ctx) {
 		ath12k_err(ab, "Failed to allocate IPA_CTX !!");
 		return -ENOMEM;
-	} else {
-		ath12k_info(ab ,"IPA_CTX allocated for ab");
-		if (ath12k_dp_ipa_global_config_alloc()) {
-			ath12k_err(ab, "Global config allocation Failed !!");
-			kfree(IPA_CTX(ab));
-			IPA_CTX(ab) = NULL;
-			return -ENOMEM;
-                }
-		IPA_CTX(ab)->ab = ab;
-		kref_init(&IPA_CTX(ab)->ref);
-		return 0;
 	}
+
+	if (ath12k_dp_ipa_global_config_alloc()) {
+		ath12k_err(ab, "Global config allocation Failed !!");
+		kfree(ipa_ctx);
+		return -ENOMEM;
+	}
+
+	ipa_ctx->ab = ab;
+	kref_init(&ipa_ctx->ref);
+	/* Publish only once initialized: read by ath12k_ipa_enqueue_evt() */
+	rcu_assign_pointer(IPA_CTX(ab), ipa_ctx);
+	ath12k_info(ab, "IPA_CTX allocated for ab");
+	return 0;
 }
 
 static void ath12k_dp_ipa_release(struct kref *ref)
 {
 	struct ath12k_ipa *ipa_ctx = container_of(ref, struct ath12k_ipa, ref);
 
+	/* Wait for enqueue_evt() readers that loaded IPA_CTX() under RCU */
+	synchronize_rcu();
 	kfree(ipa_ctx->debug_info);
 	kfree(ipa_ctx);
 }
@@ -157,7 +176,7 @@ void ath12k_dp_ipa_detach(struct ath12k_base *ab)
 	 * kref_put() calls ath12k_dp_ipa_release() (kfree) only when the
 	 * last group member drops its reference, so any removal order is
 	 * safe and no memory is leaked. */
-	IPA_CTX(ab) = NULL;
+	rcu_assign_pointer(IPA_CTX(ab), NULL);
 	kref_put(&ipa_ctx->ref, ath12k_dp_ipa_release);
 }
 EXPORT_SYMBOL(ath12k_dp_ipa_detach);
@@ -280,6 +299,11 @@ static void ath12k_dp_ipa_tx_buffer_detach(struct ath12k_base *ab)
 	struct sk_buff *skb;
 	int idx;
 
+	if (!IPA_CTX(ab)->ipa_uc_tx_rsc.tx_buf_pool_vaddr_unaligned) {
+		ath12k_info(ab, "IPA TX buffers are already detached");
+		return;
+	}
+
 	for (idx = 0; idx < IPA_CTX(ab)->ipa_uc_tx_rsc.alloc_tx_buf_cnt; idx++) {
 		skb = (struct sk_buff *)
 			IPA_CTX(ab)->ipa_uc_tx_rsc.tx_buf_pool_vaddr_unaligned[idx];
@@ -295,10 +319,15 @@ static void ath12k_dp_ipa_tx_buffer_detach(struct ath12k_base *ab)
 
 	kfree(IPA_CTX(ab)->ipa_uc_tx_rsc.tx_buf_pool_vaddr_unaligned);
 	IPA_CTX(ab)->ipa_uc_tx_rsc.tx_buf_pool_vaddr_unaligned = NULL;
+}
 
-	//TODO: fix this code 
-	//sg_free_table(&IPA_CTX(ab)->ipa_uc_tx_rsc.sgtable_tcl);
-	//sg_free_table(&IPA_CTX(ab)->ipa_uc_tx_rsc.sgtable_wbm);
+/* Free the ring sgtables built by the get_srng_rsrc arch op */
+static void ath12k_dp_ipa_free_ring_sgtables(struct ath12k_ipa *ipa_ctx)
+{
+	sg_free_table(&ipa_ctx->ipa_uc_tx_rsc.sgtable_tcl);
+	sg_free_table(&ipa_ctx->ipa_uc_tx_rsc.sgtable_wbm);
+	sg_free_table(&ipa_ctx->ipa_uc_rx_rsc.sgtable_reo);
+	sg_free_table(&ipa_ctx->ipa_uc_rx_rsc.sgtable_refill.sgtable);
 }
 
 int ath12k_dp_ipa_uc_detach(struct ath12k_base *ab)
@@ -435,10 +464,11 @@ int ath12k_dp_ipa_handle_buf_smmu_map_unmap(struct ath12k_base *ab,
 }
 EXPORT_SYMBOL(ath12k_dp_ipa_handle_buf_smmu_map_unmap);
 
+/* Map stops at the first failure; unmap walks the whole pool */
 static int ath12k_dp_ipa_tx_buf_smmu_map_unmap(struct ath12k_base *ab, bool create)
 {
 	u32 index;
-	int ret = 0;
+	int ret = 0, first_err = 0;
 	struct ath12k_ipa *ipa_ctx = IPA_CTX(ab);
 	u32 tx_buffer_cnt = ipa_ctx->ipa_uc_tx_rsc.alloc_tx_buf_cnt;
 	struct sk_buff *skb;
@@ -475,9 +505,18 @@ static int ath12k_dp_ipa_tx_buf_smmu_map_unmap(struct ath12k_base *ab, bool crea
 		buf_len = skb_end_pointer(skb) - skb->data;
 		ret = ath12k_dp_ipa_handle_buf_smmu_map_unmap(ab, skb, buf_len,
 							      create, ipa_ctx->hdl);
+		if (ret) {
+			ath12k_err(ab,
+				   "IPA: failed to %s smmu for tx buf %d: %d",
+				   create ? "map" : "unmap", index, ret);
+			if (create)
+				return ret;
+			if (!first_err)
+				first_err = ret;
+		}
 	}
 
-	return ret;
+	return first_err;
 }
 
 /* Done with SMMU mappings */
@@ -1417,9 +1456,12 @@ int ath12k_dp_ipa_setup(struct ath12k_ipa *ipa_ctx)
 	return ret;
 }
 
-int ath12k_dp_ipa_cleanup(struct ath12k_ipa *ipa_ctx)
+/* Undo ath12k_dp_ipa_setup()'s pipe connection only; the ring doorbells
+ * are not mapped until ath12k_dp_ipa_set_doorbell_paddr().
+ */
+static int ath12k_dp_ipa_disconn_pipes(struct ath12k_ipa *ipa_ctx)
 {
-	int ret = 0;
+	int ret;
 
 	ath12k_info(ipa_ctx->ab,"disconn_pipes_per_inst is called");
 	ret = ipa_wdi_disconn_pipes_per_inst(ipa_ctx->hdl);
@@ -1427,8 +1469,17 @@ int ath12k_dp_ipa_cleanup(struct ath12k_ipa *ipa_ctx)
 		ath12k_err(ipa_ctx->ab,
 				"ipa_wdi_disconn_pipes: IPA pipe cleanup failed ret:%d",
 				ret);
-		ret = -EFAULT;
+		return -EFAULT;
 	}
+
+	return 0;
+}
+
+int ath12k_dp_ipa_cleanup(struct ath12k_ipa *ipa_ctx)
+{
+	int ret;
+
+	ret = ath12k_dp_ipa_disconn_pipes(ipa_ctx);
 
 	ath12k_dp_ipa_unmap_ring_doorbell_paddr(ipa_ctx);
 
@@ -1490,7 +1541,7 @@ int ath12k_dp_ipa_uc_ol_init(struct ath12k_ipa *ipa_ctx)
 			ath12k_err(ipa_ctx->ab,
 					"Failure to map Tx buffers for IPA(status=%d)",
 					ret);
-			goto free_res;
+			goto tx_unmap;
 		}
 		ath12k_info(ipa_ctx->ab, "TX buffers mapped to IPA");
 
@@ -1523,15 +1574,30 @@ int ath12k_dp_ipa_uc_ol_init(struct ath12k_ipa *ipa_ctx)
 		 * after it is disable in TX completion path, while posting
 		 * free buffer to ring.
 		 */
-		ath12k_dp_ipa_enable_pipes(ipa_ctx);
-
+		ret = ath12k_dp_ipa_enable_pipes(ipa_ctx);
+		if (ret) {
+			ath12k_err(ipa_ctx->ab, "Failure to enable IPA pipes (status=%d)",
+				   ret);
+			goto db_unmap;
+		}
 	}
 
 	ipa_ctx->ipa_init_state = ATH12K_IPA_STATE_PIPE_CONNECTION_DONE;
+	atomic_inc(&g_instances_added);
 	goto out;
 
+db_unmap:
+	/* uc_ol_deinit() skips this, as handle_initialized is not set */
+	if (!ipa_ctx->is_db_ddr_mapped)
+		iounmap(ipa_ctx->ipa_uc_tx_rsc.tx_comp_doorbell_vaddr);
+	ath12k_dp_ipa_unmap_ring_doorbell_paddr(ipa_ctx);
 rx_init_err:
+	ath12k_dp_ipa_arch_op_rx_buf_smmu_map_unmap(ab, 0);
+tx_unmap:
+	/* Releases only the buffers flagged ATH12K_SKB_IPA_MAP_UNMAP */
 	ath12k_dp_ipa_tx_buf_smmu_map_unmap(ab, 0);
+	/* Doorbells are not mapped yet; only disconnect the pipes */
+	ath12k_dp_ipa_disconn_pipes(ipa_ctx);
 free_res:
 	ath12k_err(ipa_ctx->ab, "failure case: free allocated resources");
 	for (i = 0; i < ATH12K_IPA_UC_OPCODE_MAX; i++) {
@@ -1539,8 +1605,7 @@ free_res:
 	}
 out:
 	ath12k_info(ipa_ctx->ab, "exit: status=%d", ret);
-	atomic_inc(&g_instances_added);
-	return 0;
+	return ret;
 }
 
 int ath12k_dp_ipa_uc_ol_deinit(struct ath12k_base *ab)
@@ -1562,8 +1627,7 @@ int ath12k_dp_ipa_uc_ol_deinit(struct ath12k_base *ab)
 
 	if (!dev) {
 		ath12k_err(ab, "dev null");
-		ret = -ENOMEM;
-		goto out;
+		return -ENOMEM;
 	}
 
 	mutex_lock(&ipa_ctx->g_init_deinit_lock);
@@ -1573,6 +1637,9 @@ int ath12k_dp_ipa_uc_ol_deinit(struct ath12k_base *ab)
 		ret = 0;
 		goto out;
 	}
+
+	/* Clear under the lock so a second caller returns early */
+	ipa_ctx->handle_initialized = false;
 
 	ath12k_dp_ipa_disable_pipes(ipa_ctx);
 	atomic_set(&ipa_ctx->deinit_in_prog, 1);
@@ -1743,16 +1810,25 @@ EXPORT_SYMBOL(ath12k_dp_ipa_register_is_ipa_ready);
 
 int ath12k_dp_ipa_plugin_register_ops_extn(struct ath12k_base *ab)
 {
-	if (ath12k_dp_ipa_attach(ab))
+	int ret;
+
+	ret = ath12k_dp_ipa_attach(ab);
+	if (ret < 0)
 		return -ENOMEM;
 
-	mutex_init(&IPA_CTX(ab)->g_init_deinit_lock);
-	IPA_CTX(ab)->handle_initialized = false;
-	WRITE_ONCE(IPA_CTX(ab)->tx_ready, false);
+	/* Do not re-init a live, shared ctx */
+	if (ret == 0) {
+		mutex_init(&IPA_CTX(ab)->g_init_deinit_lock);
+		IPA_CTX(ab)->handle_initialized = false;
+		WRITE_ONCE(IPA_CTX(ab)->tx_ready, false);
+	}
+
 	/* setting smmu domain */
 	if(ath12k_dp_ipa_smmu_mem_map_setup(ab, 1)) {
 		ath12k_err(ab, "IPA: Fail in setting smmu domain");
-		ath12k_dp_ipa_detach(ab);
+		/* Free a ctx allocated here; a reused probe ctx is freed by deinit */
+		if (ret == 0)
+			ath12k_dp_ipa_detach(ab);
 		return -EFAULT;
 	}
 	return 0;
@@ -1762,17 +1838,9 @@ EXPORT_SYMBOL(ath12k_dp_ipa_plugin_register_ops_extn);
 void ath12k_dp_ipa_plugin_deregister_ops_extn(struct ath12k_base *ab)
 {
 	struct ath12k_ipa *ipa_ctx = IPA_CTX(ab);
-	struct ath12k_dp_hw_group_ipa *ipa_global_ctx;
 
 	if (!ipa_ctx)
 		return;
-
-	ipa_global_ctx = NULL;
-	if (ab->dp && ab->dp->dp_hw_grp)
-		ipa_global_ctx = ab->dp->dp_hw_grp->extn.ipa;
-
-	if (ipa_global_ctx)
-		cancel_work_sync(&ipa_global_ctx->work);
 
 	if ((READ_ONCE(ipa_ctx->ab) == ab) && dp_ipa_enable()) {
 		g_ipa_is_ready = false;
@@ -1795,7 +1863,8 @@ void ath12k_dp_ipa_plugin_deregister_ops_extn(struct ath12k_base *ab)
 		}
 
 		ath12k_dp_ipa_arch_op_srng_cleanup(ab);
-		ipa_ctx->arch_ops = NULL;
+		ath12k_dp_ipa_free_ring_sgtables(ipa_ctx);
+		WRITE_ONCE(ipa_ctx->arch_ops, NULL);
 		WRITE_ONCE(ipa_ctx->ab, NULL);
 		ath12k_dp_ipa_config_free();
 	}
@@ -1803,6 +1872,178 @@ void ath12k_dp_ipa_plugin_deregister_ops_extn(struct ath12k_base *ab)
 	ath12k_dp_ipa_detach(ab);
 }
 EXPORT_SYMBOL(ath12k_dp_ipa_plugin_deregister_ops_extn);
+
+/* ath12k_dp_rx_bufs_replenish() does skb_reserve(skb, -NET_SKB_PAD) on the
+ * 1664 B recycler profile, and a page_pool head has no room in front of it.
+ */
+#if defined(CONFIG_SKB_RECYCLE_SIZE) && (CONFIG_SKB_RECYCLE_SIZE == 1664)
+#define ATH12K_DP_IPA_RX_PP_SUPPORTED	false
+
+/* page_pool is not used on this profile; DP_RX_BUFFER_SIZE is runtime here */
+static u32 ath12k_dp_ipa_rx_pool_frag_size(void)
+{
+	return 0;
+}
+#else
+#define ATH12K_DP_IPA_RX_PP_SUPPORTED	true
+
+/**
+ * ath12k_dp_ipa_rx_pool_frag_size() - page_pool fragment size for SFE RX
+ *
+ * Each fragment holds one HW RX buffer (DP_RX_BUFFER_SIZE) followed by the
+ * skb_shared_info that build_skb() places at its tail.  dp_cmn.h selects
+ * the fragment from CONFIG_MAX_SKB_FRAGS: 2 KB (HW buffer 1728 B) when it
+ * is 17, 4 KB (HW buffer 2048 B) above that.
+ *
+ * The BUILD_BUG_ONs catch a dp_cmn.h config that would break this layout:
+ * - DP_RX_BUFFER_SIZE must be cache-line aligned, so DMA cache maintenance
+ *   of one buffer never touches its shinfo or the next buffer in the page.
+ * - HW buffer + shinfo must fit in the fragment, otherwise RXDMA would
+ *   overwrite the shinfo or the neighbouring fragment.
+ *
+ * Return: fragment size in bytes.
+ */
+static u32 ath12k_dp_ipa_rx_pool_frag_size(void)
+{
+	BUILD_BUG_ON(DP_RX_BUFFER_SIZE % SMP_CACHE_BYTES);
+	BUILD_BUG_ON(SKB_DATA_ALIGN(DP_RX_BUFFER_SIZE) +
+		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) >
+		     DP_RX_PP_FRAG_SIZE);
+	return DP_RX_PP_FRAG_SIZE;
+}
+#endif
+
+/**
+ * ath12k_dp_ipa_rx_pool_create() - Create the SFE RX page_pool for @dp
+ * @dp: DP context of the CUMAC chip
+ *
+ * Called from ath12k_wifi8_dp_umac_alloc(), after ath12k_dp_cc_rx_alloc()
+ * and before the initial RX fill, so partner chips never get a pool.
+ *
+ * dp_gro_rx_buf_enable is read once here; toggling it needs a driver reload.
+ *
+ * Return: 0 if the pool was created or is disabled, -errno otherwise.
+ */
+int ath12k_dp_ipa_rx_pool_create(struct ath12k_dp *dp)
+{
+	struct ath12k_base *ab = dp->ab;
+	u32 frag_size = ath12k_dp_ipa_rx_pool_frag_size();
+	struct page_pool_params pp_params = {
+		.order     = 0,
+		.pool_size = ATH12K_DP_IPA_RX_PP_POOL_SIZE,
+		.nid       = dev_to_node(dp->dev),
+		.dev       = dp->dev,
+		.dma_dir   = DMA_FROM_DEVICE,
+	};
+	struct ath12k_dp_ipa_rx_pool *rx_pool;
+	struct page_pool *pool;
+
+	dp->ipa_rx_pool = NULL;
+
+	if (!ATH12K_DP_IPA_RX_PP_SUPPORTED ||
+	    !ath12k_cfg_get(ab, ATH12K_INI_DP_GRO_RX_BUF_ENABLE))
+		return 0;
+
+	if (frag_size > PAGE_SIZE) {
+		ath12k_warn(ab, "RX page_pool disabled: frag %u > PAGE_SIZE\n",
+			    frag_size);
+		return 0;
+	}
+
+	rx_pool = kzalloc(sizeof(*rx_pool), GFP_KERNEL);
+	if (!rx_pool)
+		return -ENOMEM;
+
+	pool = page_pool_create(&pp_params);
+	if (IS_ERR(pool)) {
+		ath12k_err(ab, "RX page_pool create failed: %ld\n",
+			   PTR_ERR(pool));
+		kfree(rx_pool);
+		return PTR_ERR(pool);
+	}
+
+	rx_pool->pool = pool;
+	rx_pool->frag_size = frag_size;
+	spin_lock_init(&rx_pool->lock);
+	dp->ipa_rx_pool = rx_pool;
+
+	ath12k_dbg(ab, ATH12K_DBG_DP_RX,
+		   "RX page_pool: frag %u buf %u pool_size %u\n",
+		   frag_size, (u32)DP_RX_BUFFER_SIZE,
+		   ATH12K_DP_IPA_RX_PP_POOL_SIZE);
+	return 0;
+}
+EXPORT_SYMBOL(ath12k_dp_ipa_rx_pool_create);
+
+/**
+ * ath12k_dp_ipa_rx_pool_destroy() - Destroy the SFE RX page_pool of @dp
+ * @dp: DP context
+ *
+ * Must run after ath12k_dp_cc_rx_free() has released every RX skb.  Pages
+ * still held by the stack are returned to the page allocator by page_pool's
+ * deferred release.  Safe to call when no pool was created.
+ */
+void ath12k_dp_ipa_rx_pool_destroy(struct ath12k_dp *dp)
+{
+	struct ath12k_dp_ipa_rx_pool *rx_pool = dp->ipa_rx_pool;
+
+	if (!rx_pool)
+		return;
+
+	dp->ipa_rx_pool = NULL;
+	page_pool_destroy(rx_pool->pool);
+	kfree(rx_pool);
+}
+EXPORT_SYMBOL(ath12k_dp_ipa_rx_pool_destroy);
+
+/**
+ * ath12k_dp_ipa_rx_pool_alloc_skb() - Allocate an SFE RX skb from the pool
+ * @dp: DP context with a non-NULL ipa_rx_pool
+ *
+ * build_skb() on a page_pool fragment gives skb->head_frag = 1, so GRO merges
+ * the head into nr_frags instead of chaining frag_list, and the egress device
+ * does not have to GSO re-segment the aggregate.
+ *
+ * There is no skb_reserve(): RXDMA writes from skb->head.  The RX TLV
+ * (hal_desc_sz >= 128 B) is pulled later and becomes headroom, which exceeds
+ * NET_SKB_PAD.  skb_mark_for_recycle() returns the fragment to the pool on
+ * kfree_skb().  Fragment reference counting is built into page_pool on this
+ * kernel (PP_FLAG_PAGE_FRAG no longer exists).
+ *
+ * There is no legacy fallback on failure: page_pool already falls back to
+ * the page allocator, so NULL means real memory pressure and the caller
+ * retries on the next replenish.
+ *
+ * Return: skb or NULL.
+ */
+struct sk_buff *ath12k_dp_ipa_rx_pool_alloc_skb(struct ath12k_dp *dp)
+{
+	struct ath12k_dp_ipa_rx_pool *rx_pool = dp->ipa_rx_pool;
+	u32 frag_size = rx_pool->frag_size;
+	struct sk_buff *skb = NULL;
+	unsigned int offset;
+	struct page *page;
+
+	spin_lock_bh(&rx_pool->lock);
+	page = page_pool_dev_alloc_frag(rx_pool->pool, &offset, frag_size);
+	if (likely(page)) {
+		skb = build_skb(page_address(page) + offset, frag_size);
+		if (unlikely(!skb))
+			page_pool_put_full_page(rx_pool->pool, page, false);
+	}
+	if (likely(skb))
+		rx_pool->alloc_ok++;
+	else
+		rx_pool->alloc_fail++;
+	spin_unlock_bh(&rx_pool->lock);
+
+	if (unlikely(!skb))
+		return NULL;
+
+	skb_mark_for_recycle(skb);
+	return skb;
+}
+EXPORT_SYMBOL(ath12k_dp_ipa_rx_pool_alloc_skb);
 
 /* SMMU support for SDX */
 int ath12k_dp_ipa_pci_smmu_fault_handler(struct iommu_domain *domain,
@@ -2351,6 +2592,12 @@ int wlan_ipa_setup_iface(struct ath12k_ipa *ipa_ctx,
 			}
 			if (ipa_ctx->offload_gso_max_size)
 				ndev->gso_max_size = ipa_ctx->offload_gso_max_size;
+
+			/* Let GRO build superframes close to the IPA ULSO limit
+			 * so the egress device does not GSO re-segment them.
+			 */
+			WRITE_ONCE(ndev->gro_max_size, ATH12K_IPA_GRO_MAX_SIZE);
+			WRITE_ONCE(ndev->gro_ipv4_max_size, ATH12K_IPA_GRO_MAX_SIZE);
 
 			dev_put(ndev);
 		} else {
@@ -2960,12 +3207,16 @@ void ath12k_wlan_ipa_evt_handler (struct work_struct *work)
 
 		list_for_each_entry_safe(curr_evt, next_evt, &ipa_evt_list, list_elem) {
 			struct ath12k_ipa_event_entry *entry;
+			struct ath12k_ipa *ipa_ctx;
 
 			list_del_init(&curr_evt->list_elem);
 
 			struct ath12k_base *ab = dp_hw_grp->dp[curr_evt->device_id]->ab;
-			struct ath12k_ipa *ipa_ctx = ab->ath12k_base_extn.ipa_ctx;
 
+			/* Keep ipa_ctx alive until the event is dispatched */
+			mutex_lock(&g_ipa_teardown_lock);
+
+			ipa_ctx = ab->ath12k_base_extn.ipa_ctx;
 			if (!ipa_ctx) {
 				ath12k_err(ab, "IPA context not initialized\n");
 				goto err_free;
@@ -3050,10 +3301,12 @@ void ath12k_wlan_ipa_evt_handler (struct work_struct *work)
 					    curr_evt->band,
 					    curr_evt->is_mlo,
 					    curr_evt->link_id);
+			mutex_unlock(&g_ipa_teardown_lock);
 			kfree(curr_evt);
 			continue;
 
 err_free:
+			mutex_unlock(&g_ipa_teardown_lock);
 			kfree(curr_evt);
 		}
 	} while (!list_empty(&ctx->list));
@@ -3083,6 +3336,8 @@ void ath12k_ipa_enqueue_evt(enum ipa_wlan_event event, struct ath12k_link_vif *a
 	struct wlan_ipa_evt_wq_args *ev;
 	struct net_device *dev;
 	struct ieee80211_chanctx_conf *chanctx = &arvif->chanctx;
+	struct ath12k_ipa *ipa_ctx;
+	u16 session_id;
 
 	if(!dp_ipa_enable())
 		return;
@@ -3103,11 +3358,21 @@ void ath12k_ipa_enqueue_evt(enum ipa_wlan_event event, struct ath12k_link_vif *a
 		return;
 	}
 
+	/* IPA_CTX(ab) is NULL while IPA is down; detach() frees it after RCU */
+	rcu_read_lock();
+	ipa_ctx = rcu_dereference(IPA_CTX(ab));
+	if (!ipa_ctx) {
+		rcu_read_unlock();
+		return;
+	}
+	session_id = ath12k_dp_ipa_arch_op_get_session_id(ipa_ctx, arvif);
+	rcu_read_unlock();
+
 	ev = kzalloc(sizeof(*ev), GFP_ATOMIC);
 	if (!ev)
 		return;
 	ev->event = event;
-	ev->session_id = ath12k_dp_ipa_arch_op_get_session_id(IPA_CTX(ab), arvif);
+	ev->session_id = session_id;
 	ev->pdev_idx = arvif->ar->pdev_idx;
 	ev->device_id = ab->device_id;
 	strscpy(ev->dev.name, dev->name, IFNAMSIZ);
@@ -3485,7 +3750,7 @@ int ath12k_ipa_send_intrabss_enable_disable(struct ath12k_base *ab,
 	}
 
 	/* LOG: WMI INTRABSS event and update vap_state */
-	struct ath12k_ipa *ipa_ctx = IPA_CTX(ab);
+	struct ath12k_ipa *ipa_ctx = rcu_dereference(IPA_CTX(ab));
 	if (ipa_ctx && ipa_ctx->debug_info) {
 		struct ath12k_ipa_evt_entry entry = {0};
 		int i;
@@ -3545,7 +3810,7 @@ ath12k_ipa_send_uc_offload_enable_disable(struct ath12k_base *ab,
 	}
 
 	/* LOG: WMI OFFLOAD event and update vap_state */
-	struct ath12k_ipa *ipa_ctx = IPA_CTX(ab);
+	struct ath12k_ipa *ipa_ctx = rcu_dereference(IPA_CTX(ab));
 	if (ipa_ctx && ipa_ctx->debug_info) {
 		struct ath12k_ipa_evt_entry entry = {0};
 		int i;
@@ -3731,7 +3996,7 @@ ath12k_dp_ipa_peer_unmap_event_wds(struct ath12k_base *ab, u8 vdev_id, u16 peer_
 		goto exit;
 	}
 
-	ipa_ctx = ab->ath12k_base_extn.ipa_ctx;
+	ipa_ctx = rcu_dereference(IPA_CTX(ab));
 	if (!ipa_ctx) {
 		ath12k_err(ab, "ipa_ctx is null");
 		goto exit;
@@ -3784,7 +4049,7 @@ ath12k_dp_ipa_peer_map_event_wds(struct ath12k_base *ab, u8 vdev_id, u16 peer_id
 		goto exit;
 	}
 
-	ipa_ctx = ab->ath12k_base_extn.ipa_ctx;
+	ipa_ctx = rcu_dereference(IPA_CTX(ab));
 	if (!ipa_ctx) {
 		ath12k_err(ab, "ipa_ctx is null");
 		goto exit;

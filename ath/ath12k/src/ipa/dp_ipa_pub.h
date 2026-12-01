@@ -24,6 +24,12 @@ void ath12k_dp_ipa_hw_group_deinit(struct ath12k_dp_hw_group *dp_hw_grp);
 u32 ath12k_dp_ipa_arch_op_rx_default_routing(struct ath12k_base *ab,
 					     u32 reo_dest);
 
+/* SFE RX page_pool lifecycle (wifi8 umac_alloc/free); the non-IPA stubs
+ * live in core dp.h.
+ */
+int ath12k_dp_ipa_rx_pool_create(struct ath12k_dp *dp);
+void ath12k_dp_ipa_rx_pool_destroy(struct ath12k_dp *dp);
+
 #else
 static inline void
 ath12k_dp_ipa_peer_notify(struct ath12k *ar,

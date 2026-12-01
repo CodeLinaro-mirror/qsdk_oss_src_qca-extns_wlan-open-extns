@@ -2623,7 +2623,7 @@ static void ath12k_vendor_coex_apply_mask(struct wiphy *wiphy, u8 coex_mask,
 }
 
 /**
- * ath12k_vendor_coex_notify_chan_update() - notify cfg80211 of channel change
+ * ath12k_vendor_notify_chan_update() - notify cfg80211 of channel change
  * @wiphy: wiphy whose channel list was modified
  *
  * Notifies the driver's regulatory notifier (if WIPHY_FLAG_NOTIFY_REGDOM_BY_DRIVER
@@ -2633,7 +2633,7 @@ static void ath12k_vendor_coex_apply_mask(struct wiphy *wiphy, u8 coex_mask,
  * takes the wiphy pointer directly, bypassing wiphy_idx_to_wiphy() which
  * carries ASSERT_RTNL(), so there is no risk of an AB-BA deadlock.
  */
-static void ath12k_vendor_coex_notify_chan_update(struct wiphy *wiphy)
+static void ath12k_vendor_notify_chan_update(struct wiphy *wiphy)
 {
 	const struct ieee80211_regdomain *regd;
 	struct regulatory_request request = {};
@@ -2677,7 +2677,7 @@ static int ath12k_vendor_set_chan_coex_disable(struct ath12k *ar, u8 coex_mask)
 
 	ath12k_vendor_coex_apply_mask(wiphy, coex_mask, regd);
 	ar->chan_coex_disable_mask = coex_mask;
-	ath12k_vendor_coex_notify_chan_update(wiphy);
+	ath12k_vendor_notify_chan_update(wiphy);
 
 	return 0;
 }
@@ -6257,7 +6257,8 @@ void ath12k_update_regd_block_dfs_ext(struct ath12k *ar,
  * only those channels that were disabled by blockdfslist, while preserving
  * existing regulatory restrictions.
  *
- * DFS state is reset only for channels affected by blockdfslist.
+ * DFS state is reset only for channels affected by blockdfslist; existing
+ * radar NOL entries are preserved.
  */
 static void ath12k_blockdfs_apply_channels(struct ath12k *ar)
 {
@@ -6285,9 +6286,12 @@ static void ath12k_blockdfs_apply_channels(struct ath12k *ar)
 				continue;
 			chan->flags |= IEEE80211_CHAN_DISABLED;
 			set_bit(i, ar->ar_extn.blockdfs_disabled_chans);
-			chan->dfs_state = NL80211_DFS_USABLE;
-			chan->dfs_state_entered = jiffies;
-			chan->beacon_found = false;
+			/* Blocking must not clear an existing radar NOL entry. */
+			if (chan->dfs_state != NL80211_DFS_UNAVAILABLE) {
+				chan->dfs_state = NL80211_DFS_USABLE;
+				chan->dfs_state_entered = jiffies;
+				chan->beacon_found = false;
+			}
 			ath12k_dbg(ar->ab, ATH12K_DBG_REG,
 				   "blockdfslist: disabled %u MHz pdev %u\n",
 				   chan->center_freq, ar->pdev_idx);
@@ -6376,7 +6380,7 @@ static int ath12k_block_dfs_channels(struct ath12k *ar)
 	ath12k_update_regd_block_dfs_ext(ar, regd_copy);
 	ath12k_blockdfs_apply_channels(ar);
 	regulatory_update_wiphy_regd(wiphy, regd_copy);
-	regulatory_notify_wiphy_change(wiphy);
+	ath12k_vendor_notify_chan_update(wiphy);
 	return 0;
 }
 
@@ -6419,7 +6423,7 @@ static int ath12k_unblock_dfs_channels(struct ath12k *ar)
 
 	ath12k_blockdfs_apply_channels(ar);
 	regulatory_update_wiphy_regd(wiphy, regd_copy);
-	regulatory_notify_wiphy_change(wiphy);
+	ath12k_vendor_notify_chan_update(wiphy);
 	return 0;
 }
 
@@ -6435,15 +6439,23 @@ static int ath12k_unblock_dfs_channels(struct ath12k *ar)
  */
 static int ath12k_set_block_dfs_channels(struct ath12k *ar, u32 value)
 {
+	bool was_blocked = ar->ar_extn.block_dfs_channels;
+	int ret;
+
 	ar->ar_extn.block_dfs_channels = value ? 1 : 0;
 	ath12k_dbg(ar->ab, ATH12K_DBG_REG,
 		   "%s DFS channels for pdev %u\n",
 		   value ? "Blocking" : "Unblocking", ar->pdev_idx);
 
 	if (value)
-		return ath12k_block_dfs_channels(ar);
+		ret = ath12k_block_dfs_channels(ar);
 	else
-		return ath12k_unblock_dfs_channels(ar);
+		ret = ath12k_unblock_dfs_channels(ar);
+
+	if (ret)
+		ar->ar_extn.block_dfs_channels = was_blocked;
+
+	return ret;
 }
 
 static int ath12k_vendor_set_radio_params(struct wiphy *wiphy,
@@ -6454,7 +6466,6 @@ static int ath12k_vendor_set_radio_params(struct wiphy *wiphy,
 {
         int ret = -1;
 	u16 rx_ack_timeout = (value & 0xFFFF);
-	u16 pre_rx_ack_timeout = (value >> 16);
 	enum nl80211_band band;
 
         switch (param) {
@@ -7228,10 +7239,7 @@ static int ath12k_vendor_set_radio_params(struct wiphy *wiphy,
 #define MAX_TX_ACK_TIMEOUT 0xFF
                 if (rx_ack_timeout >= MIN_TX_ACK_TIMEOUT &&
                                 rx_ack_timeout <= (MAX_TX_ACK_TIMEOUT)) {
-                        if (pre_rx_ack_timeout < MIN_TX_ACK_TIMEOUT ||
-                                        pre_rx_ack_timeout > MAX_TX_ACK_TIMEOUT)
-                                pre_rx_ack_timeout = rx_ack_timeout - 20;
-                        value = (rx_ack_timeout | (pre_rx_ack_timeout << 16));
+                        value = rx_ack_timeout;
                         ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_ACK_TIMEOUT,
                                         value, ar->pdev->pdev_id);
                         if (!ret) {

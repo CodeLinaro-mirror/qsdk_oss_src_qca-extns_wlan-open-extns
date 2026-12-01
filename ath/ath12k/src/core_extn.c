@@ -2243,10 +2243,11 @@ EXPORT_SYMBOL(ath12k_dp_alloc_skb);
 #define ATH12K_RCSA_QCOM_OUI_LEN	3
 #define ATH12K_RCSA_CSA_IE_MIN_LEN	3
 
-int ath12k_vs_action_has_ml_link_info_ie_extn(struct ath12k *ar,
+int ath12k_vs_action_has_ml_link_info_ie_extn(struct ath12k_base *ab,
 					      u8 catagory,
 					      const u8 *pos,
-					      const u8 *end)
+					      const u8 *end,
+					      bool *is_rcsa)
 {
 	if (catagory != WLAN_CATEGORY_VENDOR_SPECIFIC)
 		return 0;
@@ -2257,7 +2258,7 @@ int ath12k_vs_action_has_ml_link_info_ie_extn(struct ath12k *ar,
 	if (pos + ATH12K_RCSA_QCOM_OUI_LEN > end)
 		return 0;
 
-	ath12k_dbg_level(ar->ab, ATH12K_DBG_MAC, ATH12K_DBG_L1,
+	ath12k_dbg_level(ab, ATH12K_DBG_MAC, ATH12K_DBG_L1,
 			 "rcsa_ml_info: vendor action oui=%02x:%02x:%02x\n",
 			 pos[0], pos[1], pos[2]);
 
@@ -2280,6 +2281,8 @@ int ath12k_vs_action_has_ml_link_info_ie_extn(struct ath12k *ar,
 		return 0;
 
 	pos += 2 + pos[1];
+
+	*is_rcsa = true;
 
 	return cfg80211_find_ext_elem(WLAN_EID_EXT_MLO_LINK_INFO,
 				      pos, end - pos) ? 1 : 0;

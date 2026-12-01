@@ -184,6 +184,7 @@ void ath12k_wifi8_dp_ipa_iface_setup_set_intf_idx(struct ipa_wdi_reg_intf_in_par
 						  int intf_idx);
 void ath12k_ipa_cc_init(struct ath12k_base *ab);
 void ath12k_ipa_cc_deinit(struct ath12k_base *ab);
+void ath12k_ipa_cc_set_base(struct ath12k_base *ab, u32 tqm2ipa_hp);
 u32 ath12k_ipa_cc_check(struct ath12k_base *ab);
 ssize_t ath12k_ipa_cc_dump_stats(struct ath12k_base *ab, char *buf, int size);
 

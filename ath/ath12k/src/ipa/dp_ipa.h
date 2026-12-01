@@ -136,12 +136,61 @@ struct ipa_header {
 		dev_kfree_skb_any(skb); \
 	} while (0)
 
+/* GRO aggregation limit.  The IPA ULSO path cannot take a full
+ * GRO_LEGACY_MAX_SIZE (65536 B) superframe, so stay below it.
+ */
+#define ATH12K_IPA_GRO_MAX_SIZE	64000
+
+/* SFE RX page_pool recycle ptr_ring depth; pages returned beyond this go
+ * back to the page allocator.
+ */
+#define ATH12K_DP_IPA_RX_PP_POOL_SIZE	16384
+
+/**
+ * struct ath12k_dp_ipa_rx_pool - page_pool for SFE (non-PPE) RX buffers
+ * @pool: page_pool handing out @frag_size fragments
+ * @lock: page_pool's lockless alloc cache assumes a single consumer, but
+ *	replenish runs from several REO NAPI contexts and the error paths.
+ *	TODO: per-REO-ring pools would remove this shared lock.
+ * @frag_size: fragment size, see ath12k_dp_ipa_rx_pool_frag_size()
+ * @alloc_ok: successful allocations, updated under @lock
+ * @alloc_fail: failed allocations, updated under @lock
+ *
+ * Each buffer is a page_pool fragment built with build_skb(), so
+ * skb->head_frag = 1 and GRO merges it into nr_frags instead of chaining a
+ * frag_list.  HW keeps writing DP_RX_BUFFER_SIZE from skb->head; the fragment
+ * is sized so skb_shared_info sits beyond that, so the core RX path (DMA
+ * map/unmap, cache maintenance, HTT buffer size) is unchanged.  The fragment
+ * is 2 KB when MAX_SKB_FRAGS is 17 and 4 KB above that (dp_cmn.h).
+ *
+ * Only the CUMAC chip creates it (ath12k_wifi8_dp_umac_alloc()); partner
+ * chips keep dp->ipa_rx_pool NULL and use the legacy allocator.
+ */
+struct ath12k_dp_ipa_rx_pool {
+	struct page_pool *pool;
+	/* serialises pool alloc across the REO NAPI contexts */
+	spinlock_t lock;
+	u32 frag_size;
+	u32 alloc_ok;
+	u32 alloc_fail;
+};
+
+struct sk_buff *ath12k_dp_ipa_rx_pool_alloc_skb(struct ath12k_dp *dp);
+
+/* IPA_SET_RX_BUF_SMMU_MAP - Map an RX buffer into IPA SMMU.
+ * MUST only be called for PPE pool buffers (is_ppe_desc == DP_RX_PPE_POOL).
+ * page_pool (non-PPE) buffers must never be mapped into IPA SMMU.
+ */
 #define IPA_SET_RX_BUF_SMMU_MAP(ab, skb) \
 	do { \
 		ath12k_dp_ipa_handle_buf_smmu_map_unmap(ab, skb, DP_RX_BUFFER_SIZE, 1, \
 				IPA_CTX(ab)->hdl); \
 	} while (0)
 
+/* IPA_SET_RX_BUF_SMMU_UNMAP - Unmap an RX buffer from IPA SMMU.
+ * MUST only be called for PPE pool buffers (is_ppe_desc == DP_RX_PPE_POOL).
+ * page_pool (non-PPE) buffers are never SMMU-mapped so must not be unmapped.
+ */
 #define IPA_SET_RX_BUF_SMMU_UNMAP(ab, skb, unmap) \
 	do { \
 		ath12k_dp_ipa_handle_buf_smmu_map_unmap(ab, skb, DP_RX_BUFFER_SIZE, 0, \
@@ -519,6 +568,8 @@ void ath12k_dp_ipa_plugin_deregister_ops_extn(struct ath12k_base *ab);
 void ath12k_dp_ipa_detach(struct ath12k_base *ab);
 void ath12k_ipa_update_ipa_config(struct ath12k_base *ab);
 
+extern struct mutex g_ipa_teardown_lock;
+
 int ath12k_dp_ipa_pci_smmu_fault_handler(struct iommu_domain *domain,
 					 struct device *dev, unsigned long iova,
 					 int flags, void *handler_token);
@@ -759,7 +810,6 @@ typedef struct shared_mem {
 
 /* IPA TX congestion control thresholds and timing */
 #define ATH12K_IPA_CC_BUF_USED_THRESHOLD_PCT   80
-#define ATH12K_IPA_CC_IDLE_RESET_TICKS         50  /* 5 seconds at 100ms */
 
 /**
  * struct ath12k_ipa_cc - IPA TX congestion control state
@@ -770,14 +820,11 @@ typedef struct shared_mem {
  * @tqm2ipa_ring_size:  TQM2IPA srng ring_size
  * @total_tx_bufs:      alloc_tx_buf_cnt at init time
  * @threshold:          inflight count at which PPE2TCL is halted (80% of total)
- * @ipa2tcl_hp_prev:    last sampled IPA2TCL HP
- * @tqm2ipa_hp_prev:    last sampled TQM2IPA HP
- * @inflight:           running in-flight buffer count
- * @idle_ticks:         consecutive ticks with no HP movement
+ * @base:               IPA2TCL - TQM2IPA index gap when WLAN holds no buffer
+ * @inflight:           IPA TX buffers currently held by WLAN
  * @congested:          1 when PPE2TCL is halted
  * @congestion_events:  total congestion-start events
  * @recovery_events:    total recovery events
- * @idle_resets:        total idle-detection resets of inflight counter
  */
 struct ath12k_ipa_cc {
 	u32  ipa2tcl_ring_id;
@@ -787,14 +834,11 @@ struct ath12k_ipa_cc {
 	u32  tqm2ipa_ring_size;
 	u32  total_tx_bufs;
 	u32  threshold;
-	u32  ipa2tcl_hp_prev;
-	u32  tqm2ipa_hp_prev;
+	u32  base;
 	s32  inflight;
-	u32  idle_ticks;
 	atomic_t congested;
 	u64  congestion_events;
 	u64  recovery_events;
-	u64  idle_resets;
 };
 
 /* IPA uC datapath offload Wlan Tx resources */
@@ -1702,8 +1746,11 @@ static inline u16
 ath12k_dp_ipa_arch_op_get_session_id(struct ath12k_ipa *ipa_ctx,
 			     struct ath12k_link_vif *arvif)
 {
-	if (ipa_ctx->arch_ops && ipa_ctx->arch_ops->ipa_get_session_id)
-		return ipa_ctx->arch_ops->ipa_get_session_id(arvif);
+	/* Pairs with WRITE_ONCE() in deregister */
+	struct ath12k_ipa_arch_ops *arch_ops = READ_ONCE(ipa_ctx->arch_ops);
+
+	if (arch_ops && arch_ops->ipa_get_session_id)
+		return arch_ops->ipa_get_session_id(arvif);
 
 	return arvif->vdev_id;
 }

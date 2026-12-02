@@ -576,26 +576,24 @@ static void ath12k_wifi8_dp_ipa_tx_comp_ring_init_hp(struct ath12k_ipa *ipa_ctx)
 			tqm_srng->u.dst_ring.hp_addr);
 }
 
+/* Per-cycle cleanup: free the TQM2IPA pool; rings are freed at umac_free */
+static int ath12k_wifi8_dp_ipa_srng_deinit(struct ath12k_base *ab)
+{
+	ath12k_wifi8_dp_tx_ring_deinit_ipa(ab);
+	return 0;
+}
+
+/* Per-cycle init of the rings allocated by ath12k_wifi8_dp_ipa_alloc() */
 static int ath12k_wifi8_dp_ipa_srng_setup(struct ath12k_base *ab)
 {
 	struct ath12k_hw_group *ag = ab->ag;
 	struct ath12k_base *partner_ab;
-	u64 orig_dma_mask;
-	int i, ret = 0;
+	int i, ret;
 
-	/**
-	 * Limit phys address withing 32 bit space during ring initialization since
-	 * IPA cannot handle larger address space.
-	 */
-	orig_dma_mask = dma_get_mask(ab->dev);
-	ret = dma_set_mask_and_coherent(ab->dev, DMA_BIT_MASK(32));
-	if (ret)
-		ath12k_ipa_err(ab, "failed to set DMA_BIT_MASK(32): %d", ret);
-
-	ret = ath12k_wifi8_dp_rx_ring_setup_ipa(ab);
+	ret = ath12k_wifi8_dp_rx_ring_init_ipa(ab);
 	if (ret) {
-		ath12k_ipa_err(ab, "failed to setup RX rings");
-		goto restore_dma_mask;
+		ath12k_ipa_err(ab, "failed to init RX rings");
+		return ret;
 	}
 
 	for (i = 0; i < ag->num_devices; i++) {
@@ -607,16 +605,14 @@ static int ath12k_wifi8_dp_ipa_srng_setup(struct ath12k_base *ab)
 		if (ret) {
 			ath12k_ipa_err(partner_ab,
 				       "failed to configure ipa2wbm_idle_buf ring");
-			goto ipa2wbm_idle_buf_err;
+			return ret;
 		}
 	}
 
-	dma_set_mask_and_coherent(ab->dev, orig_dma_mask);
-
-	ret = ath12k_wifi8_dp_tx_ring_setup_ipa(ab);
+	ret = ath12k_wifi8_dp_tx_ring_init_ipa(ab);
 	if (ret) {
-		ath12k_ipa_err(ab, "failed to set up tx ipa extn rings :%d", ret);
-		goto tx_err;
+		ath12k_ipa_err(ab, "failed to init tx ipa extn rings :%d", ret);
+		return ret;
 	}
 
 	/* Capture ring configuration in debug_info */
@@ -659,22 +655,6 @@ static int ath12k_wifi8_dp_ipa_srng_setup(struct ath12k_base *ab)
 		}
 	}
 
-	return ret;
-
-ipa2wbm_idle_buf_err:
-	ath12k_wifi8_dp_rx_ring_free_ipa(ab);
-restore_dma_mask:
-	dma_set_mask_and_coherent(ab->dev, orig_dma_mask);
-	return ret;
-tx_err:
-	ath12k_wifi8_dp_rx_ring_free_ipa(ab);
-	return ret;
-}
-
-static int ath12k_wifi8_dp_ipa_srng_cleanup(struct ath12k_base *ab)
-{
-	ath12k_wifi8_dp_tx_ring_cleanup_ipa(ab);
-	ath12k_wifi8_dp_rx_ring_free_ipa(ab);
 	return 0;
 }
 
@@ -793,6 +773,7 @@ ath12k_wifi8_dp_ipa_set_ipa_ctx_for_all_ab(struct ath12k_ipa *ipa_ctx)
 		return -EINVAL;
 	}
 
+	mutex_lock(&g_ipa_teardown_lock);
 	for (i = 0; i < ag->num_devices; i++) {
 		ab = ag->ab[i];
 		if (!ab || IPA_CTX(ab) == ipa_ctx)
@@ -810,8 +791,10 @@ ath12k_wifi8_dp_ipa_set_ipa_ctx_for_all_ab(struct ath12k_ipa *ipa_ctx)
 		}
 
 		kref_get(&ipa_ctx->ref);
-		IPA_CTX(ab) = ipa_ctx;
+		/* Pairs with rcu_dereference() in ath12k_ipa_enqueue_evt() */
+		rcu_assign_pointer(IPA_CTX(ab), ipa_ctx);
 	}
+	mutex_unlock(&g_ipa_teardown_lock);
 	return 0;
 }
 
@@ -1237,7 +1220,7 @@ static u32 ath12k_wifi8_dp_ipa_rx_default_routing(u32 reo_dest, struct ath12k_ba
 }
 
 static struct ath12k_ipa_arch_ops ipa_wifi8_arch_ops = {
-	.dp_srng_cleanup = ath12k_wifi8_dp_ipa_srng_cleanup,
+	.dp_srng_cleanup = ath12k_wifi8_dp_ipa_srng_deinit,
 	.dp_srng_setup = ath12k_wifi8_dp_ipa_srng_setup,
 	.dp_srng_get_rsrc = ath12k_wifi8_dp_ipa_srng_get_rsrc,
 	.dp_rx_default_routing = ath12k_wifi8_dp_ipa_rx_default_routing,
@@ -1315,6 +1298,93 @@ ath12k_wifi8_dump_ipa_ring_stats(struct ath12k_base *ab,
 	return len;
 }
 
+/* One-time IPA ring allocation from umac_alloc; persists across SSR */
+int ath12k_wifi8_dp_ipa_alloc(struct ath12k_base *ab)
+{
+	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+	struct ath12k_dp_wifi8 *dp_wifi8 = ath12k_get_dp_wifi8(dp);
+	u64 orig_dma_mask;
+	int ret;
+
+	/* Same INI gate init() uses via ath12k_ipa_update_ipa_config() */
+	if (!(ath12k_cfg_get(ab, ATH12K_INI_DP_IPA_OFFLOAD_CONFIG) &
+	      ATH12K_IPA_ENABLE_MASK))
+		return 0;
+
+	dp_wifi8->extn.ipa = kzalloc(sizeof(*dp_wifi8->extn.ipa), GFP_KERNEL);
+	if (!dp_wifi8->extn.ipa)
+		return -ENOMEM;
+
+	dp_wifi8->extn.ipa->dp_wifi8 = dp_wifi8;
+
+	/*
+	 * Limit phys address within 32 bit space during ring allocation since
+	 * IPA cannot handle larger address space.
+	 */
+	orig_dma_mask = dma_get_mask(ab->dev);
+	ret = dma_set_mask_and_coherent(ab->dev, DMA_BIT_MASK(32));
+	if (ret) {
+		ath12k_ipa_err(ab, "failed to set DMA_BIT_MASK(32): %d", ret);
+		dma_set_mask_and_coherent(ab->dev, orig_dma_mask);
+		goto err_free_container;
+	}
+
+	ret = ath12k_wifi8_dp_rx_ring_alloc_ipa(ab);
+	dma_set_mask_and_coherent(ab->dev, orig_dma_mask);
+	if (ret) {
+		ath12k_ipa_err(ab, "failed to alloc RX rings");
+		goto err_free_container;
+	}
+
+	ret = ath12k_wifi8_dp_tx_ring_alloc_ipa(ab);
+	if (ret) {
+		ath12k_ipa_err(ab, "failed to alloc tx ipa extn rings :%d", ret);
+		goto err_rx_free;
+	}
+
+	return 0;
+
+err_rx_free:
+	ath12k_wifi8_dp_rx_ring_free_ipa(ab);
+err_free_container:
+	kfree(dp_wifi8->extn.ipa);
+	dp_wifi8->extn.ipa = NULL;
+	return ret;
+}
+
+/* Counterpart to ath12k_wifi8_dp_ipa_alloc(), from umac_free */
+void ath12k_wifi8_dp_ipa_free(struct ath12k_base *ab)
+{
+	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+	struct ath12k_dp_wifi8 *dp_wifi8 = ath12k_get_dp_wifi8(dp);
+
+	if (!dp_wifi8->extn.ipa)
+		return;
+
+	ath12k_wifi8_dp_tx_ring_cleanup_ipa(ab);
+	ath12k_wifi8_dp_rx_ring_free_ipa(ab);
+
+	kfree(dp_wifi8->extn.ipa);
+	dp_wifi8->extn.ipa = NULL;
+}
+
+/* Per-cycle teardown of the shared ipa_ctx by its owner. Caller holds
+ * g_ipa_teardown_lock; a second caller finds IPA_CTX(ab) NULL.
+ */
+static void ath12k_wifi8_dp_ipa_teardown_locked(struct ath12k_base *ab)
+{
+	struct ath12k_ipa *ipa_ctx = IPA_CTX(ab);
+
+	ath12k_wifi8_dp_ipa_tqm2sw6_poller_stop(ab);
+
+	if (!ipa_ctx)
+		return;
+
+	ath12k_ipa_cc_deinit(ab);
+	ath12k_wifi8_dp_ipa_unset_group_ctx(ipa_ctx, ab);
+	ath12k_dp_ipa_plugin_deregister_ops_extn(ab);
+}
+
 int
 ath12k_wifi8_dp_ipa_init(struct ath12k_base *ab)
 {
@@ -1335,13 +1405,20 @@ ath12k_wifi8_dp_ipa_init(struct ath12k_base *ab)
 	ath12k_ipa_update_ipa_config(ab);
 	if (!dp_ipa_enable())
 		return 0;
+
+	/* Allocated by ath12k_wifi8_dp_ipa_alloc() under the same INI gate */
+	if (WARN_ON_ONCE(!dp_wifi8->extn.ipa)) {
+		ret = -EINVAL;
+		goto err_deregister;
+	}
+
 	/* Allocate and initialize IPA debug_info */
 	ipa_ctx->debug_info = kzalloc(sizeof(struct ath12k_ipa_debug_info),
 	                            GFP_KERNEL);
 	if (!ipa_ctx->debug_info) {
 		ath12k_ipa_err(ab, "Failed to allocate debug_info");
-		ath12k_dp_ipa_plugin_deregister_ops_extn(ab);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_deregister;
 	}
 
 	/* Initialize debug_info lock */
@@ -1369,17 +1446,8 @@ ath12k_wifi8_dp_ipa_init(struct ath12k_base *ab)
 	ret = ath12k_wifi8_dp_ipa_set_ipa_ctx_for_all_ab(ipa_ctx);
 	if (ret) {
 		ath12k_ipa_err(ab, "failed to set ipa_ctx for all ab");
-		goto err_debug_info;
+		goto err_deregister;
 	}
-
-	dp_wifi8->extn.ipa = kmalloc(sizeof(struct ath12k_dp_wifi8_ipa), GFP_KERNEL);
-	if (!dp_wifi8->extn.ipa) {
-		ret = -ENOMEM;
-		goto err_clear_group;
-	}
-
-	memset(dp_wifi8->extn.ipa, 0, sizeof(struct ath12k_dp_wifi8_ipa));
-	dp_wifi8->extn.ipa->dp_wifi8 = dp_wifi8;
 
 	ret = ath12k_dp_ipa_register_is_ipa_ready(ab);
 	if (ret) {
@@ -1390,22 +1458,27 @@ ath12k_wifi8_dp_ipa_init(struct ath12k_base *ab)
 	return 0;
 
 err_deregister:
-	/* srng_setup() may have armed the tqm2sw6 timer/NAPI and allocated
-	 * IPA rings inside extn.ipa: tear them down before freeing it.
-	 */
-	ath12k_wifi8_dp_ipa_unset_group_ctx(ipa_ctx, ab);
-	kfree(ipa_ctx->debug_info);
-	ipa_ctx->debug_info = NULL;
-	ath12k_dp_ipa_plugin_deregister_ops_extn(ab);
-	kfree(dp_wifi8->extn.ipa);
-	dp_wifi8->extn.ipa = NULL;
+	mutex_lock(&g_ipa_teardown_lock);
+	ath12k_wifi8_dp_ipa_teardown_locked(ab);
+	mutex_unlock(&g_ipa_teardown_lock);
 	return ret;
+}
 
-err_clear_group:
-	ath12k_wifi8_dp_ipa_unset_group_ctx(ipa_ctx, ab);
-err_debug_info:
-	kfree(ipa_ctx->debug_info);
-	ipa_ctx->debug_info = NULL;
-	ath12k_dp_ipa_plugin_deregister_ops_extn(ab);
-	return ret;
+/* Idempotent; a no-op unless @ab is the cumac_dp owner of the shared ctx */
+void
+ath12k_wifi8_dp_ipa_deinit(struct ath12k_base *ab)
+{
+	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+	struct ath12k_dp_hw_group_wifi8 *dp_hw_group_wifi8;
+
+	if (!dp || !dp->dp_hw_grp)
+		return;
+
+	dp_hw_group_wifi8 = ath12k_get_dp_hw_group_wifi8(dp->dp_hw_grp);
+	if (!dp_hw_group_wifi8 || dp_hw_group_wifi8->cumac_dp != dp)
+		return;
+
+	mutex_lock(&g_ipa_teardown_lock);
+	ath12k_wifi8_dp_ipa_teardown_locked(ab);
+	mutex_unlock(&g_ipa_teardown_lock);
 }

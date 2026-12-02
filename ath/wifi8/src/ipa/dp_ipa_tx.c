@@ -404,17 +404,17 @@ static void ath12k_wifi8_dp_ipa_tx_srng_cleanup(struct ath12k_base *ab)
 }
 
 /**
- * ath12k_wifi8_dp_ipa_tx_srng_setup() - Setup IPA2TCL, TQM2IPA rings
+ * ath12k_wifi8_dp_ipa_tx_srng_alloc() - Allocate IPA2TCL, TQM2IPA rings
  * @ab: Pointer to ath12k base structure
  *
- * Initializes TX-related IPA <-> WLAN rings.
- * ipa2tcl_ring: TX data ring to which IPA pushes packets
- * tqm2ipa_ring: TX completion ring from which IPA consumes free buffers
+ * Allocates DMA-coherent memory for the TX-related IPA <-> WLAN rings.
+ * Called once at umac_alloc time; the memory persists across
+ * fw-ready/recovery cycles.
  *
  * Return: 0 on success, negative error code on failure. On failure,
- *         any previously allocated  rings are cleaned up automatically.
+ *         any previously allocated rings are cleaned up automatically.
  */
-static int ath12k_wifi8_dp_ipa_tx_srng_setup(struct ath12k_base *ab)
+static int ath12k_wifi8_dp_ipa_tx_srng_alloc(struct ath12k_base *ab)
 {
 	int ret;
 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
@@ -437,11 +437,64 @@ static int ath12k_wifi8_dp_ipa_tx_srng_setup(struct ath12k_base *ab)
 	ipa2tcl_ring_sz = ath12k_cfg_get(ab, ATH12K_INI_DP_IPA2TCL_RING_SIZE);
 	tqm2ipa_ring_sz = ath12k_cfg_get(ab, ATH12K_INI_DP_TQM2IPA_RING_SIZE);
 
-	ret = ath12k_dp_srng_setup(ab, &dp_wifi8_ipa->ipa2tcl_ring, HAL_PPE2TCL, 0, 0,
+	ret = ath12k_dp_srng_alloc(ab, &dp_wifi8_ipa->ipa2tcl_ring, HAL_PPE2TCL, 0, 0,
 				   ipa2tcl_ring_sz);
 	if (ret) {
-		ath12k_ipa_err(ab, "failed to set up ipa2tcl tx data ring :%d", ret);
+		ath12k_ipa_err(ab, "failed to alloc ipa2tcl tx data ring :%d", ret);
 		goto err;
+	}
+
+	ret = ath12k_dp_srng_alloc(ab, &dp_wifi8_ipa->tqm2ipa_ring, HAL_TQM2PPE, 0, 0,
+				   tqm2ipa_ring_sz);
+	if (ret) {
+		ath12k_ipa_err(ab, "failed to alloc tqm2ipa tx completion ring :%d", ret);
+		goto err;
+	}
+
+	ret = ath12k_dp_srng_alloc(ab, &dp_wifi8_ipa->tqm2sw6_ring, HAL_TX_COMPLETION, 6, 0,
+				   tqm2ipa_ring_sz);
+	if (ret) {
+		ath12k_ipa_err(ab, "failed to alloc tqm2sw6 tx completion ring :%d", ret);
+		goto err;
+	}
+
+	return 0;
+
+err:
+	ath12k_wifi8_dp_ipa_tx_srng_cleanup(ab);
+	return ret;
+}
+
+/**
+ * ath12k_wifi8_dp_ipa_tx_srng_init() - Program IPA2TCL, TQM2IPA rings
+ * @ab: Pointer to ath12k base structure
+ *
+ * Called every fw-ready/recovery cycle.
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+static int ath12k_wifi8_dp_ipa_tx_srng_init(struct ath12k_base *ab)
+{
+	int ret;
+	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+	struct ath12k_dp_wifi8 *dp_wifi8;
+	struct ath12k_dp_wifi8_ipa *dp_wifi8_ipa;
+
+	if (!dp)
+		return -EINVAL;
+
+	dp_wifi8 = ath12k_get_dp_wifi8(dp);
+	if (!dp_wifi8)
+		return -EINVAL;
+
+	dp_wifi8_ipa = ath12k_wifi8_get_ipa_dp(dp_wifi8);
+	if (!dp_wifi8_ipa)
+		return -EINVAL;
+
+	ret = ath12k_dp_srng_init(ab, &dp_wifi8_ipa->ipa2tcl_ring, HAL_PPE2TCL, 0, 0);
+	if (ret) {
+		ath12k_ipa_err(ab, "failed to init ipa2tcl tx data ring :%d", ret);
+		return ret;
 	}
 
 	ath12k_ipa_info(ab, "Setup ipa2tcl ring_id=%d paddr=%pad",
@@ -452,30 +505,27 @@ static int ath12k_wifi8_dp_ipa_tx_srng_setup(struct ath12k_base *ab)
 					       HAL_RX_BUF_RBM_SW6_BM,
 					       HAL_PPE2TCL);
 
-	ret = ath12k_dp_srng_setup(ab, &dp_wifi8_ipa->tqm2ipa_ring, HAL_TQM2PPE, 0, 0,
-				   tqm2ipa_ring_sz);
+	ret = ath12k_dp_srng_init(ab, &dp_wifi8_ipa->tqm2ipa_ring, HAL_TQM2PPE, 0, 0);
 	if (ret) {
-		ath12k_ipa_err(ab, "failed to set up tqm2ipa tx completion ring :%d", ret);
-		goto err;
+		ath12k_ipa_err(ab, "failed to init tqm2ipa tx completion ring :%d", ret);
+		return ret;
 	}
 
 	ath12k_ipa_info(ab, "setup tqm2ipa ring_id=%d paddr=%pad",
 			dp_wifi8_ipa->tqm2ipa_ring.ring_id,
 			&dp_wifi8_ipa->tqm2ipa_ring.paddr);
 
-	ret = ath12k_dp_srng_setup(ab, &dp_wifi8_ipa->tqm2sw6_ring, HAL_TX_COMPLETION, 6, 0,
-				   tqm2ipa_ring_sz);
-
+	ret = ath12k_dp_srng_init(ab, &dp_wifi8_ipa->tqm2sw6_ring, HAL_TX_COMPLETION, 6, 0);
 	if (ret) {
-		ath12k_ipa_err(ab, "tqm2sw6 ring alloc/init failed: %d", ret);
-		return 0;
+		ath12k_ipa_err(ab, "failed to init tqm2sw6 tx completion ring :%d", ret);
+		return ret;
 	}
 
-	return 0;
+	ath12k_ipa_info(ab, "setup tqm2sw6 ring_id=%d paddr=%pad",
+			dp_wifi8_ipa->tqm2sw6_ring.ring_id,
+			&dp_wifi8_ipa->tqm2sw6_ring.paddr);
 
-err:
-	ath12k_wifi8_dp_ipa_tx_srng_cleanup(ab);
-	return ret;
+	return 0;
 }
 
 /**
@@ -869,41 +919,66 @@ static void ath12k_wifi8_dp_free_tx_rsrc(struct ath12k_base *ab)
 }
 
 /**
- * ath12k_wifi8_dp_tx_ring_setup_ipa() - Setup TX rings for IPA offload
+ * ath12k_wifi8_dp_tx_ring_alloc_ipa() - Allocate TX rings for IPA offload
  * @ab: Pointer to ath12k base structure
  *
- * Sets up all TX ring resources required for IPA offload:
- * - IPA2TCL and TQM2IPA SRNGs
- * - TQM2IPA buffer pool
- * - IPA TX ring resource metadata
+ * Allocates the IPA2TCL and TQM2IPA SRNGs once, at umac_alloc time. The
+ * TQM2IPA buffer pool needs the ring_id, so it is posted per cycle in
+ * ath12k_wifi8_dp_tx_ring_init_ipa().
  *
  * Return: 0 on success, negative error code on failure
  */
-int ath12k_wifi8_dp_tx_ring_setup_ipa(struct ath12k_base *ab)
+int ath12k_wifi8_dp_tx_ring_alloc_ipa(struct ath12k_base *ab)
 {
 	int ret;
 	u64 orig_dma_mask;
 
 	orig_dma_mask = dma_get_mask(ab->dev);
 	ret = dma_set_mask_and_coherent(ab->dev, DMA_BIT_MASK(32));
-	if (ret)
+	if (ret) {
 		ath12k_ipa_err(ab, "IPA Tx rings: failed to set DMA_BIT_MASK(32): %d", ret);
+		dma_set_mask_and_coherent(ab->dev, orig_dma_mask);
+		return ret;
+	}
 
-	ret = ath12k_wifi8_dp_ipa_tx_srng_setup(ab);
+	ret = ath12k_wifi8_dp_ipa_tx_srng_alloc(ab);
 
 	dma_set_mask_and_coherent(ab->dev, orig_dma_mask);
 	ath12k_ipa_info(ab, "ath12k IPA TX rings: DMA mask restored to 0x%llx",
 			orig_dma_mask);
 
 	if (ret) {
-		ath12k_ipa_err(ab, "ppe rings: ipa2tcl, tqm2ipa setup failed: %d", ret);
+		ath12k_ipa_err(ab, "ppe rings: ipa2tcl, tqm2ipa alloc failed: %d", ret);
 		return ret;
 	}
+
+	return 0;
+}
+
+/**
+ * ath12k_wifi8_dp_tx_ring_init_ipa() - Program TX rings for IPA offload
+ * @ab: Pointer to ath12k base structure
+ *
+ * Also posts the TQM2IPA buffer pool. Called every fw-ready/recovery cycle.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+int ath12k_wifi8_dp_tx_ring_init_ipa(struct ath12k_base *ab)
+{
+	int ret;
+
+	ret = ath12k_wifi8_dp_ipa_tx_srng_init(ab);
+	if (ret) {
+		ath12k_ipa_err(ab, "ppe rings: ipa2tcl, tqm2ipa init failed: %d", ret);
+		return ret;
+	}
+
+	ath12k_wifi8_dp_ipa_tx_buf_free(ab);
 
 	ret = ath12k_wifi8_dp_ipa_tx_buf_alloc(ab);
 	if (ret) {
 		ath12k_ipa_err(ab, "tqm2ipa ring buffer allocation failed: %d", ret);
-		goto err_srng_cleanup;
+		return ret;
 	}
 
 	ret = ath12k_wifi8_dp_ipa_tqm2sw6_poller_start(ab);
@@ -918,8 +993,6 @@ int ath12k_wifi8_dp_tx_ring_setup_ipa(struct ath12k_base *ab)
 
 err_buf_free:
 	ath12k_wifi8_dp_ipa_tx_buf_free(ab);
-err_srng_cleanup:
-	ath12k_wifi8_dp_ipa_tx_srng_cleanup(ab);
 	return ret;
 }
 
@@ -1073,7 +1146,7 @@ static void ath12k_dp_ipa_tqm2sw6_poll_timer(struct timer_list *t)
  *
  * Initialises a dummy netdev + NAPI context and starts the periodic
  * timer that drives ring polling.  Must be called after the tqm2sw6_ring
- * has been set up by ath12k_wifi8_dp_ipa_tx_srng_setup().
+ * has been set up by ath12k_wifi8_dp_ipa_tx_srng_init().
  *
  * Return: 0 on success, negative errno on failure.
  */
@@ -1090,6 +1163,11 @@ int ath12k_wifi8_dp_ipa_tqm2sw6_poller_start(struct ath12k_base *ab)
 	dp_wifi8_ipa = ath12k_wifi8_get_ipa_dp(dp_wifi8);
 	if (!dp_wifi8_ipa)
 		return -EINVAL;
+
+	if (dp_wifi8_ipa->tqm2sw6_poller_active) {
+		ath12k_ipa_err(ab, "tqm2sw6 poller already active\n");
+		return -EALREADY;
+	}
 
 	/* Replicate init_dummy_netdev() which is static in net/core/dev.c */
 	ndev = &dp_wifi8_ipa->tqm2sw6_napi_ctxt.ndev;
@@ -1120,7 +1198,8 @@ int ath12k_wifi8_dp_ipa_tqm2sw6_poller_start(struct ath12k_base *ab)
  * @ab: Device base pointer
  *
  * Stops the poll timer, disables NAPI, and removes the NAPI context.
- * Must be called before the tqm2sw6_ring is cleaned up.
+ * Must be called before the tqm2sw6_ring is cleaned up. No-op if the
+ * poller is not active.
  */
 void ath12k_wifi8_dp_ipa_tqm2sw6_poller_stop(struct ath12k_base *ab)
 {
@@ -1147,18 +1226,28 @@ void ath12k_wifi8_dp_ipa_tqm2sw6_poller_stop(struct ath12k_base *ab)
 }
 
 /**
+ * ath12k_wifi8_dp_tx_ring_deinit_ipa() - Free the per-cycle TQM2IPA buffer pool
+ * @ab: Pointer to ath12k base structure
+ *
+ * Called from the dp_srng_cleanup arch op, before IPA_CTX(ab) is freed.
+ */
+void ath12k_wifi8_dp_tx_ring_deinit_ipa(struct ath12k_base *ab)
+{
+	ath12k_wifi8_dp_ipa_tx_buf_free(ab);
+}
+
+/**
  * ath12k_wifi8_dp_tx_ring_cleanup_ipa() - Free IPA TX ring resources
  * @ab: Pointer to ath12k base structure
  *
- * Tears down IPA TX ring resources. This is the
- * cleanup counterpart to ath12k_wifi8_dp_tx_ring_setup_ipa()
+ * Tears down IPA TX ring resources. This is the cleanup counterpart to
+ * ath12k_wifi8_dp_tx_ring_alloc_ipa(), called at umac_free time.
  *
  * Make sure pipe_disconnect is done before this.
  *
  */
 void ath12k_wifi8_dp_tx_ring_cleanup_ipa(struct ath12k_base *ab)
 {
-	ath12k_ipa_cc_deinit(ab);
 	ath12k_wifi8_dp_ipa_tqm2sw6_poller_stop(ab);
 	ath12k_wifi8_dp_free_tx_rsrc(ab);
 	ath12k_wifi8_dp_ipa_tx_buf_free(ab);

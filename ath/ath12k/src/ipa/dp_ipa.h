@@ -712,6 +712,7 @@ struct dp_ipa_net_device_priv {
  *                             WiFi8: returns arvif->ahvif->dp_vif.ahvif_id
  *                             (group-wide unique, 1..63; 0 = invalid sentinel).
  *                             Called from ath12k_ipa_enqueue_evt().
+ * @dp_ssr_teardown:          Tear down IPA on Mode0 SSR. Idempotent.
  */
 struct ath12k_ipa_arch_ops {
 	int (*dp_srng_cleanup)(struct ath12k_base *ab);
@@ -765,6 +766,7 @@ struct ath12k_ipa_arch_ops {
 	 */
 	void (*evt_entry_add)(struct ath12k_ipa *ipa_ctx,
 			     const struct ath12k_ipa_evt_entry *entry);
+	void (*dp_ssr_teardown)(struct ath12k_base *ab);
 };
 
 struct ath12k_ipa_mac_addr {
@@ -1526,6 +1528,7 @@ int ath12k_dp_ipa_uc_detach(struct ath12k_base *ab);
 int dp_ipa_uc_attach(struct ath12k_base *ab);
 int ath12k_dp_ipa_register_is_ipa_ready(struct ath12k_base *ab);
 int ath12k_dp_ipa_uc_ol_deinit(struct ath12k_base *ab);
+void ath12k_dp_ipa_arch_op_ssr_teardown(struct ath12k_base *ab);
 int ath12k_dp_ipa_sg_tbl_setup(struct device *dev, struct sg_table *sgt,
 			       void *cpu_addr, dma_addr_t dma_addr, size_t size);
 void ath12k_dp_ipa_mac80211_rx(struct ieee80211_hw *hw, struct ieee80211_sta *sta,

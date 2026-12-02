@@ -1248,6 +1248,7 @@ static struct ath12k_ipa_arch_ops ipa_wifi8_arch_ops = {
 	.dp_ipa_w2i = ath12k_wifi8_dp_ipa_w2i,
 	.debugfs_register = ath12k_wifi8_debugfs_register_tqm2sw6,
 	.evt_entry_add = ath12k_wifi8_ipa_evt_entry_add,
+	.dp_ssr_teardown = ath12k_wifi8_dp_ipa_deinit,
 };
 
 ssize_t

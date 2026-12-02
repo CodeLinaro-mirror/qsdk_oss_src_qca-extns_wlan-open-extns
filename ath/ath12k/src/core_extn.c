@@ -1628,6 +1628,9 @@ int ath12k_wmi_op_rx_extn(enum wmi_tlv_event_id id, struct ath12k_base *ab,
 	case WMI_OEM_RESPONSE_EVENTID:
 		ath12k_wmi_lowi_oem_response_event_extn(ab, skb);
 		break;
+	case WMI_PDEV_WIFI_RADAR_CAL_COMPLETION_STATUS_EVENTID:
+		ath12k_wifi_radar_cal_event_extn(ab, skb);
+		break;
 	default:
 		return -EINVAL;
 	}

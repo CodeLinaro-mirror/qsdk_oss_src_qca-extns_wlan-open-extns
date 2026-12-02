@@ -66,8 +66,8 @@ static int ath12k_mac_op_mesh_peer_update_caps_extn_wifi8(struct ieee80211_hw *h
 
 	ath12k_peer_assoc_prepare(ar, arvif, arsta, peer_arg, true, link_sta);
 
-	/* ML-specific fields: only applicable when the peer is ML-upgraded */
-	if (sta->sta_extn.peer_info.mld.upgraded) {
+	/* ML-specific fields: sent when upgrade is in-flight or confirmed */
+	if (sta->sta_extn.peer_info.mld.state != MESH_MLD_STATE_NOT_UPGRADED) {
 		/* For SLO the peer-add link is always the assoc link; assoc_link is not
 		 * serialized in WMI when ml.enabled=false so this is a no-op for non-ML peers.
 		 * TODO: for MLO partner links, track peer-add link ID and compute properly. */
@@ -94,10 +94,19 @@ static int ath12k_mac_op_mesh_peer_update_caps_extn_wifi8(struct ieee80211_hw *h
 		goto out;
 	}
 
-	if (!wait_for_completion_timeout(&ar->peer_assoc_done, 1 * HZ))
+	if (!wait_for_completion_timeout(&ar->peer_assoc_done, 1 * HZ)) {
 		ath12k_warn(ar->ab,
 			    "wifi8 mesh: peer assoc timeout for %pM vdev %d\n",
 			    sta->addr, arvif->vdev_id);
+		if (sta->sta_extn.peer_info.mld.state == MESH_MLD_STATE_UPGRADE_PENDING) {
+			sta->sta_extn.peer_info.mld.state = MESH_MLD_STATE_NOT_UPGRADED;
+			sta->sta_extn.peer_info.mld.ml_upgrade_failed = true;
+			ret = -ETIMEDOUT;
+		}
+	} else if (sta->sta_extn.peer_info.mld.state == MESH_MLD_STATE_UPGRADE_PENDING) {
+		sta->sta_extn.peer_info.mld.state = MESH_MLD_STATE_UPGRADED;
+		pr_debug("managed_mesh_dbg: peer %pM EHT upgrade confirmed\n", sta->addr);
+	}
 
 out:
 	kfree(peer_arg);

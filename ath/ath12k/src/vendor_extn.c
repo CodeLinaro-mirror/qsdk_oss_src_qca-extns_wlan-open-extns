@@ -10557,6 +10557,48 @@ int ath12k_vendor_set_wiphy_params_extn(struct wiphy *wiphy,
 		memcpy(&value, params->data, sizeof(value));
 		params->value = value;
 		return ath12k_vendor_suspend_device_extn(wiphy, params);
+	case QCA_WLAN_VENDOR_RADIO_PARAM_BANGRADAR:
+		char buf[64], *str, *rest, *tok;
+		u8 segment = 0, radar_type = 0, agile = 0;
+		int offset = 0;
+		bool full_form = false;
+		size_t len = min_t(size_t, params->data_len, sizeof(buf) - 1);
+
+		memcpy(buf, params->data, len);
+		buf[len] = '\0';
+		str = strim(buf);
+
+		if (strlen(str) > 2) {
+			rest = str;
+
+			tok = strsep(&rest, " \t");
+			if (!tok || kstrtou8(tok, 16, &segment))
+				return -EINVAL;
+
+			rest = skip_spaces(rest ?: "");
+			tok = strsep(&rest, " \t");
+			if (!tok || kstrtou8(tok, 16, &radar_type))
+				return -EINVAL;
+
+			rest = skip_spaces(rest ?: "");
+			tok = strsep(&rest, " \t");
+			if (!tok || kstrtoint(tok, 10, &offset))
+				return -EINVAL;
+
+			rest = skip_spaces(rest ?: "");
+			tok = strsep(&rest, " \t");
+			if (!tok || kstrtou8(tok, 16, &agile))
+				return -EINVAL;
+
+			/* reject extra trailing tokens */
+			if (rest && *skip_spaces(rest))
+				return -EINVAL;
+
+			full_form = true;
+		}
+
+		return ath12k_vendor_bangradar_inject(ar, full_form, segment,
+						      radar_type, offset, agile);
 
 	default:
 		if (params->data_len < sizeof(u32)) {

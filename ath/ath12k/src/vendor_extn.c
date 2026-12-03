@@ -12108,6 +12108,29 @@ static int ath12k_vendor_get_arvif_params(struct ath12k_link_vif *arvif,
 		ret = 0;
 		break;
 	}
+	case QCA_WLAN_VENDOR_VDEV_PARAM_MON_PHYMODE: {
+		struct ath12k_mac_get_any_chanctx_conf_arg ctx_arg = { .ar = ar };
+		struct cfg80211_chan_def *def;
+
+		if (arvif->ahvif->vif->type != NL80211_IFTYPE_MONITOR)
+			return -EOPNOTSUPP;
+
+		ieee80211_iter_chan_contexts_atomic(ath12k_ar_to_hw(ar),
+						    ath12k_mac_get_any_chanctx_conf_iter,
+						    &ctx_arg);
+		if (!ctx_arg.chanctx_conf)
+			return -ENOTCONN;
+
+		/* Same lookup the monitor vdev start uses */
+		def = &ctx_arg.chanctx_conf->def;
+		*value = ath12k_mac_get_phymode(ar, def->chan->band, def->width);
+		ath12k_dbg(NULL, ATH12K_DBG_CFG,
+			   "mon_phymode: freq %u width %d phymode %s\n",
+			   def->chan->center_freq, def->width,
+			   ath12k_phymode_str(*value));
+		ret = 0;
+		break;
+	}
 	case QCA_WLAN_VENDOR_VDEV_PARAM_TX_MON_FILL_LVL: {
 		ret = ath12k_dp_tx_mon_get_fill_level(&ar->dp, value);
 		ath12k_dbg(NULL, ATH12K_DBG_DP_MON,

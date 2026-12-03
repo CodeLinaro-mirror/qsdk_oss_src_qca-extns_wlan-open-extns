@@ -35,7 +35,8 @@ static inline void ath12k_dmb(void)
 void ath12k_dp_tx_hw_group_extn_init(struct ath12k_dp_hw_group *dp_hw_grp);
 /**
  * ath12k_dp_tx_assign_buffer_hot() - Assign a TX descriptor from the hot list
- * @dp_hw_grp: HW group containing the per-ring hot and free descriptor lists
+ * @dp:        device DP handle owning the HW group's per-ring hot and free
+ *             descriptor lists.
  * @ring_id:   TX ring index (pool_id)
  *
  * Fast-path descriptor allocation for the DP_SKB_FAST_TX path.  Tries to
@@ -48,5 +49,5 @@ void ath12k_dp_tx_hw_group_extn_init(struct ath12k_dp_hw_group *dp_hw_grp);
  *         exhausted.
  */
 struct ath12k_tx_desc_info *
-ath12k_dp_tx_assign_buffer_hot(struct ath12k_dp_hw_group *dp_hw_grp, u8 ring_id);
+ath12k_dp_tx_assign_buffer_hot(struct ath12k_dp *dp, u8 ring_id);
 #endif // DP_TX_EXTN_H

@@ -17,6 +17,9 @@
 #define WLAN_OUI_QCN_CCK_RX_5G_ENABLED_POS     0
 #define WLAN_OUI_QCN_CCK_TX_5G_ENABLED_POS     1
 #define WLAN_OUI_QCN_CCK_SUPPORT_ATTRIB_LEN    1
+/* Board ID attribute: 2-byte LE PCI-style device ID identifying the peer. */
+#define WLAN_OUI_QCN_ATTR_BOARD_ID             0x10
+#define WLAN_OUI_QCN_BOARD_ID_ATTRIB_LEN       2
 
 /* QCN attribute ID for VHT MCS 10/11 (1024-QAM) support.
  * Payload: 1 byte, value 1 = supported, 0 = not supported.

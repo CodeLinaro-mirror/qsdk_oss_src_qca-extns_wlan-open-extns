@@ -11,24 +11,6 @@
 #include "me.h"
 #include "debug.h"
 
-static void ath12k_me_stats_aggregate(struct ath12k_dp_vif *dp_vif,
-				      struct ath12k_me_stats *agg)
-{
-	int ring;
-
-	memset(agg, 0, sizeof(*agg));
-
-	for (ring = 0; ring < DP_TCL_NUM_RING_MAX; ring++) {
-		struct ath12k_me_stats *st = &dp_vif->stats[ring].tx_i.me;
-
-		agg->total_mc += st->total_mc;
-		agg->me_mcuc += st->me_mcuc;
-		agg->me5_hits += st->me5_hits;
-		agg->me6_hits += st->me6_hits;
-		agg->me_fail += st->me_fail;
-	}
-}
-
 int ath12k_me_info_print_extn(struct ath12k_me_db *me_db,
 			struct ath12k_dp_vif *dp_vif)
 {
@@ -41,7 +23,7 @@ int ath12k_me_info_print_extn(struct ath12k_me_db *me_db,
 	if (!me_db || !dp_vif)
 		return -ENOENT;
 
-	ath12k_me_stats_aggregate(dp_vif, &agg);
+	agg = dp_vif->dbg_stats.tx_dbg_i.me;
 
 	if (me_db->me_flags & ATH12K_ME_FLAGS_BIT_ME5)
 		me_val = 5;

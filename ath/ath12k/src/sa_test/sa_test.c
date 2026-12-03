@@ -86,10 +86,8 @@ static int sa_init_radio_params(struct smartantenna_params *sa_params,
 	return SA_PARALLEL_MODE;
 }
 
-/* GPIO pins for Smart Antenna is specific to board design.
- * User can create own mechanism of feeding these GPIOs.
- * During Radio Init, driver requests to get GPIOs. That can be
- * packed and sent back in response.
+/* GPIO pins are board-specific. Set gpio_initialized when real settings
+ * are provided; providers must explicitly mark them before returning.
  */
 static void sa_set_gpio_config(struct ath12k_sa_gpio_config *cfg)
 {
@@ -101,6 +99,7 @@ static void sa_set_gpio_config(struct ath12k_sa_gpio_config *cfg)
 	cfg->gpio_func[1] = 0;
 	cfg->gpio_func[2] = 0;
 	cfg->gpio_func[3] = 0;
+	cfg->gpio_initialized = false;
 }
 
 static void sa_reset_global_training_param(void)
@@ -1176,6 +1175,10 @@ sa_test_get_gpio_config(u8 radio_id, struct ath12k_sa_gpio_config *gpio_cfg)
 		gpio_cfg->gpio_pin[i] = radio->gpio_cfg.gpio_pin[i];
 	for (i = 0; i < SA_MAX_GPIO_FUNCS; i++)
 		gpio_cfg->gpio_func[i] = radio->gpio_cfg.gpio_func[i];
+	/* GPIO providers must set this when supplying GPIOs; otherwise the host
+	 * intentionally sends an empty GPIO array to firmware.
+	 */
+	gpio_cfg->gpio_initialized = radio->gpio_cfg.gpio_initialized;
 
 	SA_DEBUG_PRINT(SA_DEBUG_LVL1, radio_id,
 		       "SA Test: GIPOs To be fed by Customer Algo module;\n");

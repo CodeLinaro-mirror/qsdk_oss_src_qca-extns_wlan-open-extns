@@ -461,12 +461,13 @@ sa_core_wmi_send_smart_ant_enable(struct ath12k *ar, u32 tx_ant, u32 rx_ant,
 	struct wmi_pdev_smart_ant_gpio_handle_cmd *gpio_param;
 	struct wmi_tlv *tlv;
 	struct sk_buff *skb;
-	int i, ret, len;
+	int i, gpio_count, ret, len;
 	void *ptr;
 	u32 *pdev_sa_flag;
 
+	gpio_count = gpio_cfg->gpio_initialized ? WMI_SMART_ANT_HAL_MAX : 0;
 	len = sizeof(*cmd) + TLV_HDR_SIZE +
-	      WMI_SMART_ANT_HAL_MAX * sizeof(*gpio_param) +
+	      gpio_count * sizeof(*gpio_param) +
 	      TLV_HDR_SIZE + sizeof(u32);
 	skb = ath12k_wmi_alloc_skb(wmi->wmi_ab, len);
 	if (!skb)
@@ -484,7 +485,7 @@ sa_core_wmi_send_smart_ant_enable(struct ath12k *ar, u32 tx_ant, u32 rx_ant,
 	cmd->enable = sa_ar->enable_mask & SA_ENABLE_MASK;
 
 	ptr = skb->data + sizeof(*cmd);
-	len = WMI_SMART_ANT_HAL_MAX * sizeof(*gpio_param);
+	len = gpio_count * sizeof(*gpio_param);
 	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
 		      FIELD_PREP(WMI_TLV_LEN, len);
@@ -492,21 +493,17 @@ sa_core_wmi_send_smart_ant_enable(struct ath12k *ar, u32 tx_ant, u32 rx_ant,
 	ptr += TLV_HDR_SIZE;
 	gpio_param = ptr;
 
-	for (i = 0; i < WMI_SMART_ANT_HAL_MAX; i++) {
+	for (i = 0; i < gpio_count; i++) {
 		gpio_param->tlv_header =
 			FIELD_PREP(WMI_TLV_TAG,
 				   WMI_TAG_PDEV_SMART_ANT_GPIO_HANDLE) |
 			FIELD_PREP(WMI_TLV_LEN,
 				   sizeof(*gpio_param) - TLV_HDR_SIZE);
-		if (sa_ar->sa_mode == WMI_SMART_ANT_MODE_SERIAL) {
-			if (i < WMI_SMART_ANT_MAX_SERIAL_ANT) {
-				gpio_param->gpio_pin = gpio_cfg->gpio_pin[i];
-				gpio_param->gpio_func = gpio_cfg->gpio_func[i];
-			} else {
-				gpio_param->gpio_pin = 0;
-				gpio_param->gpio_func = 0;
-			}
-		} else if (sa_ar->sa_mode == WMI_SMART_ANT_MODE_PARALLEL) {
+		if (sa_ar->sa_mode == WMI_SMART_ANT_MODE_SERIAL &&
+		    i >= WMI_SMART_ANT_MAX_SERIAL_ANT) {
+			gpio_param->gpio_pin = 0;
+			gpio_param->gpio_func = 0;
+		} else {
 			gpio_param->gpio_pin = gpio_cfg->gpio_pin[i];
 			gpio_param->gpio_func = gpio_cfg->gpio_func[i];
 		}

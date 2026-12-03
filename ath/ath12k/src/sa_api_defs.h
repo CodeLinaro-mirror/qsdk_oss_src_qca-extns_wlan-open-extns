@@ -108,11 +108,14 @@ struct ath12k_sa_config {
 /**
  * struct ath12k_sa_gpio_config - Smart Antenna GPIO configuration
  * @gpio_pin: Platform specific GPIO numbers
- * @gpio_func: GPIO fucntions
+ * @gpio_func: GPIO functions
+ * @gpio_initialized: Set when GPIOs should be sent to firmware. Providers
+ *                    configuring GPIOs must explicitly set this flag.
  */
 struct ath12k_sa_gpio_config {
 	u32 gpio_pin[SA_MAX_GPIO_PINS];
 	u32 gpio_func[SA_MAX_GPIO_FUNCS];
+	bool gpio_initialized;
 };
 
 /**

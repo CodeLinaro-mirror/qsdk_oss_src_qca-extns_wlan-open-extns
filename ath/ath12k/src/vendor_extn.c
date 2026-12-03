@@ -8824,12 +8824,6 @@ static int ath12k_vendor_set_scan_blanking_mode_extn(
 		return -EINVAL;
 	}
 
-	if (ar->ar_extn.scan_blanking_mode == mode) {
-		ath12k_dbg(ar->ab, ATH12K_DBG_CFG,
-			   "scan_blanking_mode already %u, skip\n", mode);
-		return 0;
-	}
-
 	ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_SET_SCAN_BLANKING_MODE,
 					mode, ar->pdev->pdev_id);
 	if (ret) {
@@ -8852,10 +8846,14 @@ int ath12k_vendor_get_scan_blanking_mode_extn(struct wiphy *wiphy, u64 *value)
 	if (!ar)
 		return -EOPNOTSUPP;
 
-	*value = ar->ar_extn.scan_blanking_mode;
+	if (ar->ar_extn.scan_blanking_mode == ATH12K_SCAN_BLANKING_MODE_INVALID)
+		*value = 0;
+	else
+		*value = ar->ar_extn.scan_blanking_mode;
+
 	ath12k_dbg(ar->ab, ATH12K_DBG_CFG,
 		   "scan_blanking_mode get: mode=%u\n",
-		   ar->ar_extn.scan_blanking_mode);
+		   (u32)*value);
 	return 0;
 }
 

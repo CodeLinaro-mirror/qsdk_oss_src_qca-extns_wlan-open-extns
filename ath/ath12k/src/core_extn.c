@@ -1676,6 +1676,7 @@ void ath12k_mac_setup_extn(struct ath12k *ar)
 	ath12k_custom_txrx_init(ar);
 	ath12k_extn_ini_debugfs_register(ar->ab);
 	ar->ar_extn.cac_timeout_override_ms = NO_CAC_OVERRIDE;
+	ar->ar_extn.scan_blanking_mode = ATH12K_SCAN_BLANKING_MODE_INVALID;
 
 	/* Initialize CBS params */
 	ath12k_cbs_init(ar);
@@ -1691,6 +1692,33 @@ void ath12k_mac_setup_extn(struct ath12k *ar)
 	init_completion(&ar->ar_extn.lowi_oem_done);
 	wiphy_work_init(&ar->ar_extn.change_scan_vap_pwr_mode_work,
 			ath12k_change_scan_vap_pwr_mode_work);
+}
+
+void ath12k_restore_scan_blanking_mode_extn(struct ath12k_base *ab)
+{
+	struct ath12k_pdev *pdev;
+	struct ath12k *ar;
+	u8 mode;
+	int i, ret;
+
+	for (i = 0; i < ab->num_radios; i++) {
+		pdev = &ab->pdevs[i];
+		ar = pdev->ar;
+		if (!ar || !ath12k_scan_radio_supported(pdev) ||
+		    !ath12k_scan_radio_blanking_supported(pdev))
+			continue;
+
+		mode = ar->ar_extn.scan_blanking_mode;
+		if (mode == ATH12K_SCAN_BLANKING_MODE_INVALID)
+			continue;
+
+		ret = ath12k_wmi_pdev_set_param(ar,
+					      WMI_PDEV_PARAM_SET_SCAN_BLANKING_MODE,
+					      mode, pdev->pdev_id);
+		if (ret)
+			ath12k_warn(ab, "failed to restore scan blanking mode %u on pdev %u: %d\n",
+				    mode, pdev->pdev_id, ret);
+	}
 }
 
 void ath12k_mac_cleanup_unregister_extn(struct ath12k *ar)

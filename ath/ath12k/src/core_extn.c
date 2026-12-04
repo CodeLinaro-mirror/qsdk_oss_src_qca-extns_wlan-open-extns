@@ -42,6 +42,7 @@
 #include <linux/device.h>
 #include <linux/slab.h>
 #include "../wmi.h"
+#include "../dp_mon.h"
 #include "ini.h"
 #include "rropinfo.h"
 #include "qcn_extns/if_meta_hdr.h"
@@ -2813,3 +2814,84 @@ void ath12k_boot_kpi_extn(const char *fmt, ...)
 #endif
 }
 EXPORT_SYMBOL(ath12k_boot_kpi_extn);
+
+/**
+ * ath12k_update_fast_xmit_flag_extn() - Disable fast_xmit when special features
+ *                                       are active
+ * @arvif: link vif to evaluate
+ *
+ * Checks whether any of the following proprietary features are enabled on the
+ * given interface or its underlying pdev/radio and disables the fast transmit
+ * path accordingly:
+ *   - dp_stats_mask based: rate_stats, peer_ext_stats, delay_stats,
+ *     jitter_stats, vow_stats
+ *   - Mesh mode (vap_submode check)
+ *   - Non-ethernet encapsulation: Native WiFi or Raw mode
+ *   - Raw mode at group level
+ *   - Smart monitor VAP
+ *   - Scan radio / special VAP
+ *   - VoW debug (carrier_vow_optimization)
+ *   - Multi-group key (max_num_group_keys > 1)
+ *
+ * If ANY feature is active, sets IEEE80211_OFFLOAD_FAST_XMIT_DISABLED
+ * on vif->offload_flags; otherwise clears it.
+ */
+void ath12k_update_fast_xmit_flag_extn(struct ath12k_link_vif *arvif)
+{
+	struct ath12k_vif *ahvif = arvif->ahvif;
+	struct ieee80211_vif *vif = ahvif->vif;
+	struct ath12k *ar = arvif->ar;
+	struct ath12k_pdev_dp *dp_pdev;
+	bool disable = false;
+
+	if (!ar || !vif)
+		return;
+
+	dp_pdev = &ar->dp;
+
+	/* 1. dp_stats_mask: rate_stats, peer_ext_stats, vow_stats,
+	 *    delay_stats, jitter_stats
+	 */
+	if (dp_pdev->dp_stats_mask & (DP_ENABLE_EXT_RX_STATS |
+				      DP_ENABLE_EXT_TX_STATS |
+				      DP_ENABLE_VOW_STATS))
+		disable = true;
+
+	/* 2. Mesh mode */
+	if (ahvif->vap_submode &&
+	    QCA_WLAN_VENDOR_VAP_IS_MESH_MODE(ahvif->vap_submode))
+		disable = true;
+
+	/* 3. Non-ethernet encapsulation (Native WiFi or Raw mode) */
+	if (ahvif->dp_vif.dp_features & (DP_FEATURE_NATIVE_WIFI |
+					  DP_FEATURE_RAW_MODE))
+		disable = true;
+
+	/* 4. Raw mode at group level */
+	if (test_bit(ATH12K_GROUP_FLAG_RAW_MODE, &ar->ab->ag->flags))
+		disable = true;
+
+	/* 5. Smart monitor VAP */
+	if (ath12k_dp_smart_mon_enabled(ar))
+		disable = true;
+
+	/* 6. Scan radio / special VAP */
+	if (ath12k_scan_radio_supported(ar->pdev))
+		disable = true;
+
+	/* 7. VoW debug (carrier_vow_optimization) */
+	if (ath12k_carrier_vow_optimization)
+		disable = true;
+
+	/* 8. Multi-group key (max_num_group_keys > 1) */
+	if (test_bit(WMI_TLV_SERVICE_VDEV_MULTI_GROUP_KEY_SUPPORT,
+		     ar->ab->wmi_ab.svc_map) &&
+	    ATH12K_GROUP_KEYS_NUM_MAX > 1)
+		disable = true;
+
+	/* Apply or clear the flag */
+	if (disable)
+		vif->offload_flags |= IEEE80211_OFFLOAD_FAST_XMIT_DISABLED;
+	else
+		vif->offload_flags &= ~IEEE80211_OFFLOAD_FAST_XMIT_DISABLED;
+}

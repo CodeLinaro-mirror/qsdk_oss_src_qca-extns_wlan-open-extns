@@ -1516,6 +1516,10 @@ void ath12k_mac_update_encap_decap_ext(struct ieee80211_vif *vif,
 static inline void ath12k_boot_kpi_extn(const char *fmt, ...)
 {
 }
+
+static inline void ath12k_update_fast_xmit_flag_extn(struct ath12k_link_vif *arvif)
+{
+}
 #else
 
 struct ath12k_dp_hw_group_extn {
@@ -2497,5 +2501,15 @@ static inline bool ath12k_is_rule_non_country(const struct ieee80211_reg_rule *r
 {
 	return rule->mode == NL80211_REG_NO_POWER_MODE;
 }
+
+/**
+ * ath12k_update_fast_xmit_flag_extn() - Disable fast_xmit based on features
+ * @arvif: link vif to evaluate
+ *
+ * Checks whether any proprietary features are enabled that require
+ * disabling the fast transmit path. Sets or clears
+ * IEEE80211_OFFLOAD_FAST_XMIT_DISABLED on vif->offload_flags.
+ */
+void ath12k_update_fast_xmit_flag_extn(struct ath12k_link_vif *arvif);
 #endif /* CPTCFG_QCN_EXTN */
 #endif /* ATH12K_CMN_EXTN_H */

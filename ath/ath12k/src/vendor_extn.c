@@ -18860,13 +18860,22 @@ ath12k_cotdma_e2e_config_policy[QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1] = {
 };
 EXPORT_SYMBOL(ath12k_cotdma_e2e_config_policy);
 
+/* Resolve the radio and vdev a MAPC vendor command is sent to.
+ * An explicit MLO_LINK_ID selects that link. Otherwise, if @peer_addr names a
+ * known peer, use the link the peer was created on, since the default link of
+ * the vif may be on another radio than the one that owns the peer. Fall back
+ * to the default link when there is no peer or it is not found.
+ */
 static int ath12k_mapc_resolve_ar_arvif(struct wireless_dev *wdev,
-					struct ath12k_vif *ahvif,
-					u8 mlo_link_id,
+					struct ieee80211_vif *vif,
+					const u8 *peer_addr, u8 mlo_link_id,
 					struct ath12k **ar_out,
 					struct ath12k_link_vif **arvif_out)
 {
+	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
 	struct ath12k_link_vif *arvif;
+	struct ath12k_link_sta *arsta;
+	struct ieee80211_sta *sta;
 	struct ath12k *ar;
 
 	if (mlo_link_id != 0xff) {
@@ -18878,7 +18887,25 @@ static int ath12k_mapc_resolve_ar_arvif(struct wireless_dev *wdev,
 			return -ENODEV;
 	} else {
 		arvif = &ahvif->deflink;
-		ar    = arvif->ar;
+
+		if (peer_addr) {
+			rcu_read_lock();
+			sta = ieee80211_find_sta(vif, peer_addr);
+			if (sta) {
+				arsta = &ath12k_sta_to_ahsta(sta)->deflink;
+				if (arsta->arvif && arsta->arvif->ar)
+					arvif = arsta->arvif;
+			}
+			rcu_read_unlock();
+
+			if (arvif != &ahvif->deflink)
+				ath12k_dbg(arvif->ar->ab, ATH12K_DBG_PEER,
+					   "MAPC vendor: peer %pM uses its own link %u radio_idx %u instead of vif deflink\n",
+					   peer_addr, arvif->link_id,
+					   arvif->ar->radio_idx);
+		}
+
+		ar = arvif->ar;
 		if (!ar)
 			return -ENODEV;
 	}
@@ -18932,7 +18959,15 @@ int ath12k_vendor_mapc_peer_params_extn(struct wiphy *wiphy,
 		}
 	}
 
-	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
+	/* Peer MAC is mandatory */
+	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_PEER_MAC]) {
+		ath12k_err(NULL, "MAPC vendor: missing peer MAC\n");
+		return -EINVAL;
+	}
+	ether_addr_copy(peer_addr,
+			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_PEER_MAC]));
+
+	ret = ath12k_mapc_resolve_ar_arvif(wdev, vif, peer_addr,
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
 		return ret;
@@ -18943,14 +18978,6 @@ int ath12k_vendor_mapc_peer_params_extn(struct wiphy *wiphy,
 		ath12k_err(ab, "MAPC vendor: FW Co-TDMA svc bit absent, skipping\n");
 		return -EOPNOTSUPP;
 	}
-
-	/* Peer MAC is mandatory */
-	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_PEER_MAC]) {
-		ath12k_err(NULL, "MAPC vendor: missing peer MAC\n");
-		return -EINVAL;
-	}
-	ether_addr_copy(peer_addr,
-			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_PEER_MAC]));
 
 	if (tb[QCA_WLAN_VENDOR_ATTR_MAPC_Q2Q_APID_TO])
 		q2q_apid_to = nla_get_u16(tb[QCA_WLAN_VENDOR_ATTR_MAPC_Q2Q_APID_TO]);
@@ -19056,7 +19083,14 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 		}
 	}
 
-	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
+	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_PEER_MAC]) {
+		ath12k_err(NULL, "MAPC TXOP policy: missing peer MAC\n");
+		return -EINVAL;
+	}
+	ether_addr_copy(peer_addr,
+			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_PEER_MAC]));
+
+	ret = ath12k_mapc_resolve_ar_arvif(wdev, vif, peer_addr,
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
 		return ret;
@@ -19067,13 +19101,6 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 		ath12k_err(ab, "MAPC TXOP policy: Co-TDMA svc bit absent, skipping\n");
 		return -EOPNOTSUPP;
 	}
-
-	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_PEER_MAC]) {
-		ath12k_err(NULL, "MAPC TXOP policy: missing peer MAC\n");
-		return -EINVAL;
-	}
-	ether_addr_copy(peer_addr,
-			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_PEER_MAC]));
 
 	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_COTDMA_PARAMS]) {
 		ath12k_err(NULL, "MAPC TXOP policy: missing COTDMA_PARAMS for %pM\n",
@@ -19257,7 +19284,7 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 		return -EINVAL;
 	}
 
-	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
+	ret = ath12k_mapc_resolve_ar_arvif(wdev, vif, NULL,
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
 		return ret;
@@ -19309,6 +19336,19 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 			nla_memcpy(entry.bsta_mac,
 				   etb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_E2E_ENTRY_PEER_BACKHAUL_MAC],
 				   ETH_ALEN);
+		}
+
+		/* Each entry names its own neighbor peer, which may sit on another
+		 * radio than the vif's default link: send it to the peer's radio.
+		 */
+		ret = ath12k_mapc_resolve_ar_arvif(wdev, vif, entry.mapc_peer_mac,
+						   mlo_link_id, &ar, &arvif);
+		if (ret)
+			return ret;
+		if (!test_bit(WMI_TLV_SERVICE_UHR_MAX_CTDMA_AP_PEERS_SUPPORT,
+			      ar->ab->wmi_ab.svc_map)) {
+			ath12k_err(ar->ab, "cotdma_e2e: Co-TDMA svc bit absent\n");
+			return -EOPNOTSUPP;
 		}
 
 		/* Build WMI arg and send per-entry */
@@ -19430,7 +19470,14 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 		}
 	}
 
-	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
+	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC]) {
+		ath12k_err(NULL, "MAPC GET PARAMS: missing peer MAC\n");
+		return -EINVAL;
+	}
+	ether_addr_copy(peer_addr,
+			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC]));
+
+	ret = ath12k_mapc_resolve_ar_arvif(wdev, vif, peer_addr,
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
 		return ret;
@@ -19441,13 +19488,6 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 		ath12k_err(ab, "MAPC GET PARAMS: Co-TDMA svc bit absent\n");
 		return -EOPNOTSUPP;
 	}
-
-	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC]) {
-		ath12k_err(NULL, "MAPC GET PARAMS: missing peer MAC\n");
-		return -EINVAL;
-	}
-	ether_addr_copy(peer_addr,
-			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC]));
 
 	/* Read per-peer cache under data_lock */
 	rcu_read_lock();

@@ -3346,6 +3346,29 @@ bool ath12k_dp_ipa_is_two_tx_pipes_enabled_extn(struct ath12k_base *ab)
 }
 EXPORT_SYMBOL(ath12k_dp_ipa_is_two_tx_pipes_enabled_extn);
 
+/* Pick host or IPA ownership of TX ring 2 for this device by switching
+ * to the matching ring-mask profile. Runs in device init (boot and SSR)
+ * before IRQ/srng setup; everything after reads the chosen profile.
+ */
+int ath12k_dp_ipa_select_ring_mask(struct ath12k_base *ab)
+{
+	struct ath12k_hw_ring_mask *rm = ab->hw_params->ring_mask;
+	bool alt = ath12k_dp_ipa_is_two_tx_pipes_enabled_extn(ab);
+
+	if (rm->ipa_alt_tx_pipe == alt)
+		return 0;
+
+	if (!rm->ipa_pair) {
+		ath12k_err(ab, "no IPA alt TX pipe ring mask for %s\n",
+			   ab->hw_params->name);
+		return -EOPNOTSUPP;
+	}
+
+	ab->hw_params->ring_mask = rm->ipa_pair;
+	return 0;
+}
+EXPORT_SYMBOL(ath12k_dp_ipa_select_ring_mask);
+
 static inline char
 *wlan_ipa_get_iface_ifname(struct wlan_ipa_iface_context *iface)
 {

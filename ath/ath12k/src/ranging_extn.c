@@ -1539,12 +1539,28 @@ int ath12k_create_rtt_vdev_extn(struct ath12k *ar, const u8 *sta_mac)
 	struct ath12k_base *ab = ar->ab;
 	struct ath12k_link_vif *arvif;
 	struct ath12k_wmi_vdev_create_arg arg = {};
+	struct ath12k *ar_iter;
 	u8 mac_addr[ETH_ALEN];
-	int vdev_id, ret;
+	int vdev_id, ret, i;
 
 	if (ath12k_scan_radio_supported(ar->pdev)) {
 		ath12k_warn(ab, "LOWI: cannot create RTT vdev on scan radio\n");
 		return -ENODEV;
+	}
+
+	/* RTT vdev uses the STA netdev MAC (required for PASN), and FW
+	 * rejects two vdevs with the same MAC on one SoC. Allow only one
+	 * RTT vdev per SoC: skip if a sibling radio on this ab has one.
+	 */
+	for_each_ar(ar->ah, ar_iter, i) {
+		if (ar_iter->ab != ab || !ar_iter->ar_extn.rtt_vif)
+			continue;
+
+		ath12k_info(ab,
+			    "LOWI: RTT vdev already exists on radio_idx=%u vdev_id=%u, skip radio_idx=%u\n",
+			    ar_iter->radio_idx, ar_iter->ar_extn.rtt_vif->vdev_id,
+			    ar->radio_idx);
+		return -EEXIST;
 	}
 
 	arvif = kzalloc(sizeof(*arvif), GFP_KERNEL);

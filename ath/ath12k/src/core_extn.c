@@ -2602,15 +2602,23 @@ EXPORT_SYMBOL(ath12k_mac_op_add_interface_extn);
  * (rtt_vif) that was pre-created at add_interface time is no longer
  * needed — the FW will use the real STA vdev for PASN peer-creates instead.
  * Destroy it now to avoid leaving a stale vdev in the FW.
+ *
+ * The RTT vdev shares the STA MAC and FW rejects duplicate vdev MACs per
+ * SoC, so destroy it on every radio of this SoC, not just this one.
  */
 void ath12k_rtt_vdev_assoc_extn(struct ath12k *ar,
 			   struct ath12k_link_vif *arvif)
 {
+	struct ath12k *ar_iter;
+	int i;
+
 	if (arvif->ahvif->vdev_type != WMI_VDEV_TYPE_STA)
 		return;
 
-	if (ar->ar_extn.rtt_vif)
-		ath12k_destroy_rtt_vdev_extn(ar);
+	for_each_ar(ar->ah, ar_iter, i) {
+		if (ar_iter->ab == ar->ab && ar_iter->ar_extn.rtt_vif)
+			ath12k_destroy_rtt_vdev_extn(ar_iter);
+	}
 }
 EXPORT_SYMBOL(ath12k_rtt_vdev_assoc_extn);
 

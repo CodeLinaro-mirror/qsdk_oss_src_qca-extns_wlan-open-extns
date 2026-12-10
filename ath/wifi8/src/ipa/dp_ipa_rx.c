@@ -200,16 +200,16 @@ static void ath12k_wifi8_dp_ipa_ipa2wbm_srng_free(struct ath12k_base *ab)
 }
 
 /**
- * ath12k_wifi8_dp_ipa_ipa2wbm_srng_setup() - Setup IPA2WBM rings
+ * ath12k_wifi8_dp_ipa_ipa2wbm_srng_alloc() - Allocate IPA2WBM ring memory
  * @ab: Pointer to ath12k base structure
  *
- * Initializes and sets up all IPA to WBM rings.
- * These rings are used to replenish RX bufs to IPA2WBM pool.
+ * Allocates DMA-coherent memory for all IPA to WBM rings. Called once at
+ * umac_alloc time; the memory persists across fw-ready/recovery cycles.
  *
  * Return: 0 on success, negative error code on failure. On failure,
  *         all allocated rings are cleaned up automatically.
  */
-static int ath12k_wifi8_dp_ipa_ipa2wbm_srng_setup(struct ath12k_base *ab)
+static int ath12k_wifi8_dp_ipa_ipa2wbm_srng_alloc(struct ath12k_base *ab)
 {
 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
 	struct ath12k_dp_wifi8 *dp_wifi8 = ath12k_get_dp_wifi8(dp);
@@ -219,29 +219,29 @@ static int ath12k_wifi8_dp_ipa_ipa2wbm_srng_setup(struct ath12k_base *ab)
 	u32 idle_ring_sz = ath12k_cfg_get(ab, ATH12K_INI_DP_IPA2WBM_IDLE_RING_SZ);
 	int ret;
 
-	ret = ath12k_dp_srng_setup(ab,
+	ret = ath12k_dp_srng_alloc(ab,
 					&dp_wifi8_ipa->ipa2wbm_ring[0],
 					HAL_PPE2WBM_BUF, 0, 0,
 					ipa_ring_sz);
 	if (ret) {
-		ath12k_ipa_err(ab, "failed to setup IPA2WBM_HOST refill ring (0)");
+		ath12k_ipa_err(ab, "failed to alloc IPA2WBM_IPA refill ring (0)");
 		goto fail;
 	}
 
-	ret = ath12k_dp_srng_setup(ab,
+	ret = ath12k_dp_srng_alloc(ab,
 					&dp_wifi8_ipa->ipa2wbm_ring[1],
 					HAL_PPE2WBM_BUF, 1, 0,
 					host_ring_sz);
 	if (ret) {
-		ath12k_ipa_err(ab, "failed to setup IPA2WBM_IPA refill ring (1)");
+		ath12k_ipa_err(ab, "failed to alloc IPA2WBM_HOST refill ring (1)");
 		goto fail;
 	}
 
-	ret = ath12k_dp_srng_setup(ab, &dp_wifi8_ipa->ipa2wbm_idle_buf_ring,
+	ret = ath12k_dp_srng_alloc(ab, &dp_wifi8_ipa->ipa2wbm_idle_buf_ring,
 				   HAL_PPE2WBM_IDLE_BUF, 0, 0,
 				   idle_ring_sz);
 	if (ret) {
-		ath12k_ipa_err(ab, "failed to setup wbm idle buf ring");
+		ath12k_ipa_err(ab, "failed to alloc wbm idle buf ring");
 		goto fail;
 	}
 
@@ -249,6 +249,41 @@ static int ath12k_wifi8_dp_ipa_ipa2wbm_srng_setup(struct ath12k_base *ab)
 fail:
 	ath12k_wifi8_dp_ipa_ipa2wbm_srng_free(ab);
 	return ret;
+}
+
+/**
+ * ath12k_wifi8_dp_ipa_ipa2wbm_srng_init() - Program IPA2WBM ring registers
+ * @ab: Pointer to ath12k base structure
+ *
+ * Called every fw-ready/recovery cycle.
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+static int ath12k_wifi8_dp_ipa_ipa2wbm_srng_init(struct ath12k_base *ab)
+{
+	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+	struct ath12k_dp_wifi8 *dp_wifi8 = ath12k_get_dp_wifi8(dp);
+	struct ath12k_dp_wifi8_ipa *dp_wifi8_ipa = ath12k_wifi8_get_ipa_dp(dp_wifi8);
+	int i, ret;
+
+	for (i = 0; i < ATH12K_DP_WIFI8_IPA2WBM_MAX; i++) {
+		ret = ath12k_dp_srng_init(ab,
+					  &dp_wifi8_ipa->ipa2wbm_ring[i],
+					  HAL_PPE2WBM_BUF, i, 0);
+		if (ret) {
+			ath12k_ipa_err(ab, "failed to init WBM refill ring (%d)", i);
+			return ret;
+		}
+	}
+
+	ret = ath12k_dp_srng_init(ab, &dp_wifi8_ipa->ipa2wbm_idle_buf_ring,
+				  HAL_PPE2WBM_IDLE_BUF, 0, 0);
+	if (ret) {
+		ath12k_ipa_err(ab, "failed to init wbm idle buf ring");
+		return ret;
+	}
+
+	return 0;
 }
 
 /**
@@ -324,16 +359,17 @@ void ath12k_wifi8_dp_ipa_reo_srng_free(struct ath12k_base *ab)
 }
 
 /**
- * ath12k_wifi8_dp_ipa_reo_srng_setup() - Setup IPA REO destination ring
+ * ath12k_wifi8_dp_ipa_reo_srng_alloc() - Allocate IPA REO destination ring
  * @ab: Pointer to ath12k base structure
  *
- * Initializes and configures the REO2SW5 destination ring for IPA offload
- * operation. All the offload packets will be steered to this ring.
+ * Allocates DMA-coherent memory for the REO2SW5 destination ring. Called
+ * once at umac_alloc time; the memory persists across fw-ready/recovery
+ * cycles.
  *
  * Return: 0 on success, negative error code on failure. On failure,
  *         allocated resources are automatically cleaned up.
  */
-static int ath12k_wifi8_dp_ipa_reo_srng_setup(struct ath12k_base *ab)
+static int ath12k_wifi8_dp_ipa_reo_srng_alloc(struct ath12k_base *ab)
 {
 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
 	struct ath12k_dp_wifi8 *dp_wifi8 = ath12k_get_dp_wifi8(dp);
@@ -341,11 +377,11 @@ static int ath12k_wifi8_dp_ipa_reo_srng_setup(struct ath12k_base *ab)
 	u32 reo2sw5_ring_sz = ath12k_cfg_get(ab, ATH12K_INI_DP_IPA_REO2SW5_RING_SIZE);
 	int ret;
 
-	ret = ath12k_dp_srng_setup(ab, &dp_wifi8_ipa->reo2sw5,
+	ret = ath12k_dp_srng_alloc(ab, &dp_wifi8_ipa->reo2sw5,
 				   HAL_REO_DST, ATH12K_DP_WIFI8_IPA_REO2SW5_IDX,
 				   0, reo2sw5_ring_sz);
 	if (ret) {
-		ath12k_ipa_err(ab, "failed to setup reo_dst_ring");
+		ath12k_ipa_err(ab, "failed to alloc reo_dst_ring");
 		goto err_reo_cleanup;
 	}
 
@@ -357,30 +393,51 @@ err_reo_cleanup:
 }
 
 /**
- * ath12k_wifi8_dp_rx_ring_setup_ipa() - Setup RX rings for IPA offload
+ * ath12k_wifi8_dp_ipa_reo_srng_init() - Program IPA REO destination ring
  * @ab: Pointer to ath12k base structure
  *
- * Main entry point for setting up all rx rings required for IPA
- * offload operation. This function orchestrates the complete IPA RX
- * ring initialization sequence including:
- * - Setting up REO2SW5 and IPA2WBM rings
- * - Initializing idle buffer ring with RX buffers
+ * Called every fw-ready/recovery cycle.
  *
- * Return: 0 on success, negative error code on failure
+ * Return: 0 on success, negative error code on failure.
  */
-int ath12k_wifi8_dp_rx_ring_setup_ipa(struct ath12k_base *ab)
+static int ath12k_wifi8_dp_ipa_reo_srng_init(struct ath12k_base *ab)
 {
+	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+	struct ath12k_dp_wifi8 *dp_wifi8 = ath12k_get_dp_wifi8(dp);
+	struct ath12k_dp_wifi8_ipa *dp_wifi8_ipa = ath12k_wifi8_get_ipa_dp(dp_wifi8);
 	int ret;
 
-	ret = ath12k_wifi8_dp_ipa_reo_srng_setup(ab);
+	ret = ath12k_dp_srng_init(ab, &dp_wifi8_ipa->reo2sw5,
+				  HAL_REO_DST, ATH12K_DP_WIFI8_IPA_REO2SW5_IDX, 0);
 	if (ret) {
-		ath12k_ipa_err(ab, "reo2sw5 ring setup failed");
+		ath12k_ipa_err(ab, "failed to init reo_dst_ring");
 		return ret;
 	}
 
-	ret = ath12k_wifi8_dp_ipa_ipa2wbm_srng_setup(ab);
+	return 0;
+}
+
+/**
+ * ath12k_wifi8_dp_rx_ring_alloc_ipa() - Allocate RX rings for IPA offload
+ * @ab: Pointer to ath12k base structure
+ *
+ * Called once from umac_alloc.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+int ath12k_wifi8_dp_rx_ring_alloc_ipa(struct ath12k_base *ab)
+{
+	int ret;
+
+	ret = ath12k_wifi8_dp_ipa_reo_srng_alloc(ab);
 	if (ret) {
-		ath12k_ipa_err(ab, "ipa2wbm ring setup failed");
+		ath12k_ipa_err(ab, "reo2sw5 ring alloc failed");
+		return ret;
+	}
+
+	ret = ath12k_wifi8_dp_ipa_ipa2wbm_srng_alloc(ab);
+	if (ret) {
+		ath12k_ipa_err(ab, "ipa2wbm ring alloc failed");
 		goto err_reo_free;
 	}
 
@@ -389,6 +446,33 @@ int ath12k_wifi8_dp_rx_ring_setup_ipa(struct ath12k_base *ab)
 err_reo_free:
 	ath12k_wifi8_dp_ipa_reo_srng_free(ab);
 	return ret;
+}
+
+/**
+ * ath12k_wifi8_dp_rx_ring_init_ipa() - Program RX rings for IPA offload
+ * @ab: Pointer to ath12k base structure
+ *
+ * Called every fw-ready/recovery cycle.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+int ath12k_wifi8_dp_rx_ring_init_ipa(struct ath12k_base *ab)
+{
+	int ret;
+
+	ret = ath12k_wifi8_dp_ipa_reo_srng_init(ab);
+	if (ret) {
+		ath12k_ipa_err(ab, "reo2sw5 ring init failed");
+		return ret;
+	}
+
+	ret = ath12k_wifi8_dp_ipa_ipa2wbm_srng_init(ab);
+	if (ret) {
+		ath12k_ipa_err(ab, "ipa2wbm ring init failed");
+		return ret;
+	}
+
+	return 0;
 }
 
 /*
@@ -484,7 +568,7 @@ unlock:
  * @ab: Pointer to ath12k base structure
  *
  * Tears down and frees all IPA receive ring resources. This is the
- * cleanup counterpart to ath12k_wifi8_dp_rx_ring_setup_ipa() and
+ * cleanup counterpart to ath12k_wifi8_dp_rx_ring_alloc_ipa() and
  * is called from main ath12k.
  *
  * Make sure pipe_disconnect is done before this.

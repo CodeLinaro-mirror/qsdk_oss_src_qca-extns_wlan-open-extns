@@ -16,6 +16,7 @@
 #include "sa_api.h"
 #include "cbs_extn.h"
 #include "extap_extn.h"
+#include "wifi_radar_extn.h"
 
 struct ath12k;
 struct ath12k_base;
@@ -58,6 +59,8 @@ struct ath12k_srng_dump_filter;
 #define ATH12K_HW_MAX_QUEUES MIN(NR_CPUS, 5)
 #endif
 
+#define ATH12K_SCAN_BLANKING_MODE_INVALID 0xff
+
 struct ath12k_mgmt;
 struct ath12k_mgmt_irq_grp;
 struct mgmt_srng;
@@ -68,6 +71,7 @@ struct ath12k_peer_cap_info_extn {
 	u8 higher_vhtmcs_supp;
 	u32 he_cap_info_internal;
 	bool qcn_node;
+	bool multi_ap_mesh_node;
 	u16 board_id;
 };
 
@@ -487,6 +491,8 @@ struct ath12k_link_sta_extn {
 	struct sa_sta_extn sa_sta;
 	/* True when the peer advertised a valid QCN vendor IE. */
 	bool qcn_node;
+	/* AP-side Multi-AP backhaul STA marker from the association request. */
+	bool multi_ap_mesh_node;
 	/* Board ID from QCN IE attr 0x10 (2-byte LE PCI device ID); 0 if absent. */
 	u16 board_id;
 	u8 higher_vhtmcs_supp;
@@ -607,6 +613,7 @@ struct ath12k_mcast_key {
 /**
  * struct ath12k_extn - ath12k driver private extensions
  * @esp:  esp extensions structure
+ * @wifi_radar: RCU-protected Wi-Fi Radar state for this radio.
  * @raw_pkt_ctx:   raw packet home/off-channel context.
  * @radio_kobj:    pointer to radio kernel object.
  * @vifs_kobj:     Pointer to vifs kernel object.
@@ -649,6 +656,7 @@ struct ath12k_mcast_key {
  */
 struct ath12k_extn {
 	struct esp_extn esp;
+	struct ath12k_wifi_radar_extn __rcu *wifi_radar;
 	struct ath12k_raw_pkt_ctx raw_pkt_ctx;
 	struct ath12k_monraw_pkt_ctx monraw_pkt_ctx;
 
@@ -1508,6 +1516,10 @@ void ath12k_mac_update_encap_decap_ext(struct ieee80211_vif *vif,
 static inline void ath12k_boot_kpi_extn(const char *fmt, ...)
 {
 }
+
+static inline void ath12k_update_fast_xmit_flag_extn(struct ath12k_link_vif *arvif)
+{
+}
 #else
 
 struct ath12k_dp_hw_group_extn {
@@ -1567,6 +1579,8 @@ struct ath12k_base_extn {
 #endif
 	/* Smart Antenna Specific */
 	struct sa_base_extn sa_base;
+	/* Wi-Fi Radar caps from service ready ext2 / caps event */
+	struct ath12k_wifi_radar_soc_caps_extn wr_caps;
 };
 
 void ath12k_mac_hw_allocate_extn(struct ieee80211_hw *hw,
@@ -1752,6 +1766,7 @@ void ath12k_mac_setup_radio_iface_comb_extn(
 		struct ieee80211_iface_combination *comb);
 
 void ath12k_mac_setup_extn(struct ath12k *ar);
+void ath12k_restore_scan_blanking_mode_extn(struct ath12k_base *ab);
 
 void ath12k_mac_dfs_violation_recovery_extn(struct ath12k_link_vif *arvif,
 					    struct ieee80211_chanctx_conf *ctx);
@@ -2486,5 +2501,15 @@ static inline bool ath12k_is_rule_non_country(const struct ieee80211_reg_rule *r
 {
 	return rule->mode == NL80211_REG_NO_POWER_MODE;
 }
+
+/**
+ * ath12k_update_fast_xmit_flag_extn() - Disable fast_xmit based on features
+ * @arvif: link vif to evaluate
+ *
+ * Checks whether any proprietary features are enabled that require
+ * disabling the fast transmit path. Sets or clears
+ * IEEE80211_OFFLOAD_FAST_XMIT_DISABLED on vif->offload_flags.
+ */
+void ath12k_update_fast_xmit_flag_extn(struct ath12k_link_vif *arvif);
 #endif /* CPTCFG_QCN_EXTN */
 #endif /* ATH12K_CMN_EXTN_H */

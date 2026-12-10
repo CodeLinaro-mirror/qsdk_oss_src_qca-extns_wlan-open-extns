@@ -86,7 +86,8 @@ struct ath12k_dp_wifi8_ipa_tqm2sw6_stats {
  * @ipa2tcl_ring: TX data ring to which IPA enqueues packets
  * @tqm2ipa_ring: TX completion ring from which IPA consumes free buffers
  * @tqm2sw6_ring: TX completion ring (tqm2sw6)
- * @tqm2sw6_poller_active: Flag to synchronize the tqm2sw6 NAPI scheduling
+ * @tqm2sw6_poller_active: Flag to synchronize the tqm2sw6 NAPI scheduling.
+ *	Set between poller_start() and poller_stop().
  * @tqm2sw6_napi_ctxt: Standalone NAPI context for polling tqm2sw6_ring
  * @tqm2sw6_poll_timer: Periodic timer that schedules tqm2sw6 NAPI poll
  * @tqm2sw6_stats: Runtime statistics for the tqm2sw6 poller
@@ -109,6 +110,7 @@ int ath12k_wifi8_dp_ipa_init(struct ath12k_base *ab);
 ssize_t ath12k_wifi8_dump_ipa_ring_stats(struct ath12k_base *ab,
 					 struct ath12k_dp_wifi8 *dp_wifi8,
 					 char *buf, int size);
+void ath12k_wifi8_dp_ipa_deinit(struct ath12k_base *ab);
 
 #define ATH12K_DP_IPA_VP_MIN	64
 #define ATH12K_DP_IPA_VP_MAX	255
@@ -164,18 +166,23 @@ void ath12k_dp_ipa_set_ppe_vp_entry_config(struct ath12k_ipa_vp_profile *vp_prof
 void ath12k_dp_ipa_hal_tx_set_ppe_vp_entry(struct ath12k_base *ab,
 					   u8 vp_num,
 					   struct ath12k_ipa_vp_profile *vp_profile);
-int ath12k_wifi8_dp_rx_ring_setup_ipa(struct ath12k_base *ab);
+int ath12k_wifi8_dp_rx_ring_alloc_ipa(struct ath12k_base *ab);
+int ath12k_wifi8_dp_rx_ring_init_ipa(struct ath12k_base *ab);
 void ath12k_wifi8_dp_rx_ring_free_ipa(struct ath12k_base *ab);
 int ath12k_wifi8_dp_ipa_ipa2wbm_idle_buf_ring_init(struct ath12k_base *ab);
 void ath12k_wifi8_dp_fill_rx_src(struct ath12k_base *ab);
 int ath12k_wifi8_dp_rx_ipa2wbm_idle_buf_config_qcn9625(struct ath12k_base *ab);
-int ath12k_wifi8_dp_tx_ring_setup_ipa(struct ath12k_base *ab);
+int ath12k_wifi8_dp_tx_ring_alloc_ipa(struct ath12k_base *ab);
+int ath12k_wifi8_dp_tx_ring_init_ipa(struct ath12k_base *ab);
+void ath12k_wifi8_dp_tx_ring_deinit_ipa(struct ath12k_base *ab);
 void ath12k_wifi8_dp_tx_ring_cleanup_ipa(struct ath12k_base *ab);
 int ath12k_wifi8_dp_ipa_tqm2sw6_handler(struct ath12k_dp *dp, int budget);
 int ath12k_wifi8_dp_ipa_tqm2sw6_poller_start(struct ath12k_base *ab);
 void ath12k_wifi8_dp_ipa_tqm2sw6_poller_stop(struct ath12k_base *ab);
 void ath12k_wifi8_debugfs_register_tqm2sw6(struct ath12k *ar);
 int ath12k_wifi8_dp_fill_tx_src(struct ath12k_base *ab);
+int ath12k_wifi8_dp_ipa_alloc(struct ath12k_base *ab);
+void ath12k_wifi8_dp_ipa_free(struct ath12k_base *ab);
 int ath12k_wifi8_dp_ipa_rx_buf_smmu_map_unmap(struct ath12k_base *ab, bool create);
 void ath12k_wifi8_dp_ipa_iface_setup_set_vp_num(u8 link_id,
 						struct ipa_wdi_reg_intf_in_params *in);

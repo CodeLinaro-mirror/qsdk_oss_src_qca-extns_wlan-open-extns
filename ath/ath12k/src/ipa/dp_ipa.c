@@ -4248,6 +4248,95 @@ void ath12k_dp_ipa_vif_notify(struct ath12k_link_vif *arvif,
 	ath12k_ipa_enqueue_evt(evt, arvif, arvif->bssid, is_mlo);
 }
 
+/* Send WLAN_AP_DISCONNECT to IPA for every AP vdev on each device sharing
+ * @ab's IPA ctx before Mode0 SSR. On wifi8 the owner's teardown clears the
+ * partners' IPA_CTX, so their own later call would drop the events.
+ * ipa_ctx is only compared, never dereferenced; enqueue_evt() re-reads
+ * IPA_CTX() under RCU. Must not hold g_ipa_teardown_lock: the event
+ * handler takes it, and this flushes the handler.
+ */
+static void ath12k_dp_ipa_ssr_notify_ap_disconnect(struct ath12k_base *ab)
+{
+	struct ath12k_dp_hw_group_ipa *ipa_global_ctx;
+	struct ath12k_base *partner_ab;
+	struct ath12k_ipa *ipa_ctx;
+	struct ath12k *ar;
+	struct ath12k_link_vif *arvif;
+	struct wiphy *wiphy;
+	int i, j;
+
+	if (!ath12k_ipa_config_is_enabled())
+		return;
+
+	ath12k_dbg(ab, ATH12K_DBG_IPA, "IPA SSR Reset Started\n");
+
+	ipa_ctx = IPA_CTX(ab);
+	if (!ipa_ctx)
+		return;
+
+	for (i = 0; i < ab->ag->num_devices; i++) {
+		partner_ab = ab->ag->ab[i];
+		if (!partner_ab || partner_ab->is_bypassed ||
+		    IPA_CTX(partner_ab) != ipa_ctx)
+			continue;
+
+		for (j = 0; j < partner_ab->num_radios; j++) {
+			ar = READ_ONCE(partner_ab->pdevs[j].ar);
+			if (!ar)
+				continue;
+
+			wiphy = ath12k_ar_to_hw(ar)->wiphy;
+
+			wiphy_lock(wiphy);
+			list_for_each_entry(arvif, &ar->arvifs, list) {
+				if (arvif->ahvif &&
+				    arvif->ahvif->vdev_type == WMI_VDEV_TYPE_AP)
+					ath12k_ipa_enqueue_evt(WLAN_AP_DISCONNECT,
+							       arvif, arvif->bssid,
+							       ath12k_mac_is_ml_arvif(arvif));
+			}
+			wiphy_unlock(wiphy);
+		}
+	}
+
+	/* Deliver the events before the teardown. flush_work() only drains
+	 * queued events: later ones are dropped by enqueue_evt() once
+	 * IPA_CTX() is NULL, or by the handler, which re-checks it under
+	 * g_ipa_teardown_lock.
+	 */
+	ipa_global_ctx = ab->dp->dp_hw_grp->extn.ipa;
+	if (ipa_global_ctx)
+		flush_work(&ipa_global_ctx->work);
+}
+
+/**
+ * ath12k_dp_ipa_arch_op_ssr_teardown() - Tear down IPA on Mode0 SSR
+ * @ab: ath12k base
+ *
+ * Notifies IPA of the AP disconnects, then calls the arch teardown op.
+ * Idempotent; the teardown is serialized by g_ipa_teardown_lock against
+ * the reset_work of the other group members.
+ */
+void ath12k_dp_ipa_arch_op_ssr_teardown(struct ath12k_base *ab)
+{
+	struct ath12k_ipa_arch_ops *arch_ops = NULL;
+	struct ath12k_ipa *ipa_ctx;
+
+	ath12k_dp_ipa_ssr_notify_ap_disconnect(ab);
+
+	/* The ctx may be shared and freed by its owner (wifi8); arch_ops is a
+	 * static table, so it stays valid after rcu_read_unlock().
+	 */
+	rcu_read_lock();
+	ipa_ctx = rcu_dereference(IPA_CTX(ab));
+	if (ipa_ctx)
+		arch_ops = READ_ONCE(ipa_ctx->arch_ops);
+	rcu_read_unlock();
+
+	if (arch_ops && arch_ops->dp_ssr_teardown)
+		arch_ops->dp_ssr_teardown(ab);
+}
+
 int ath12k_dp_ipa_hw_group_init(struct ath12k_base *ab,
 				struct ath12k_dp_hw_group *dp_hw_grp)
 {

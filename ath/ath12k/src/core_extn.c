@@ -42,6 +42,7 @@
 #include <linux/device.h>
 #include <linux/slab.h>
 #include "../wmi.h"
+#include "../dp_mon.h"
 #include "ini.h"
 #include "rropinfo.h"
 #include "qcn_extns/if_meta_hdr.h"
@@ -1436,6 +1437,7 @@ void ath12k_apply_peer_cap_info_extn(struct ath12k_vif *ahvif,
 	u8 higher_vhtmcs_supp;
 	u32 he_cap_info_internal;
 	bool qcn_node;
+	bool multi_ap_mesh_node;
 	u16 board_id;
 	u8 link_id;
 
@@ -1474,11 +1476,13 @@ void ath12k_apply_peer_cap_info_extn(struct ath12k_vif *ahvif,
 	higher_vhtmcs_supp = found_peer->higher_vhtmcs_supp;
 	he_cap_info_internal = found_peer->he_cap_info_internal;
 	qcn_node = found_peer->qcn_node;
+	multi_ap_mesh_node = found_peer->multi_ap_mesh_node;
 	board_id = found_peer->board_id;
 
 	arsta->arsta_extn.higher_vhtmcs_supp = higher_vhtmcs_supp;
 	arsta->arsta_extn.he_cap_info_internal = he_cap_info_internal;
 	arsta->arsta_extn.qcn_node = qcn_node;
+	arsta->arsta_extn.multi_ap_mesh_node = multi_ap_mesh_node;
 	arsta->arsta_extn.board_id = board_id;
 
 	rcu_read_lock();
@@ -1491,6 +1495,7 @@ void ath12k_apply_peer_cap_info_extn(struct ath12k_vif *ahvif,
 		link_arsta->arsta_extn.higher_vhtmcs_supp = higher_vhtmcs_supp;
 		link_arsta->arsta_extn.he_cap_info_internal = he_cap_info_internal;
 		link_arsta->arsta_extn.qcn_node = qcn_node;
+		link_arsta->arsta_extn.multi_ap_mesh_node = multi_ap_mesh_node;
 		link_arsta->arsta_extn.board_id = board_id;
 	}
 	rcu_read_unlock();
@@ -1624,6 +1629,9 @@ int ath12k_wmi_op_rx_extn(enum wmi_tlv_event_id id, struct ath12k_base *ab,
 	case WMI_OEM_RESPONSE_EVENTID:
 		ath12k_wmi_lowi_oem_response_event_extn(ab, skb);
 		break;
+	case WMI_PDEV_WIFI_RADAR_CAL_COMPLETION_STATUS_EVENTID:
+		ath12k_wifi_radar_cal_event_extn(ab, skb);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1669,6 +1677,7 @@ void ath12k_mac_setup_extn(struct ath12k *ar)
 	ath12k_custom_txrx_init(ar);
 	ath12k_extn_ini_debugfs_register(ar->ab);
 	ar->ar_extn.cac_timeout_override_ms = NO_CAC_OVERRIDE;
+	ar->ar_extn.scan_blanking_mode = ATH12K_SCAN_BLANKING_MODE_INVALID;
 
 	/* Initialize CBS params */
 	ath12k_cbs_init(ar);
@@ -1684,6 +1693,33 @@ void ath12k_mac_setup_extn(struct ath12k *ar)
 	init_completion(&ar->ar_extn.lowi_oem_done);
 	wiphy_work_init(&ar->ar_extn.change_scan_vap_pwr_mode_work,
 			ath12k_change_scan_vap_pwr_mode_work);
+}
+
+void ath12k_restore_scan_blanking_mode_extn(struct ath12k_base *ab)
+{
+	struct ath12k_pdev *pdev;
+	struct ath12k *ar;
+	u8 mode;
+	int i, ret;
+
+	for (i = 0; i < ab->num_radios; i++) {
+		pdev = &ab->pdevs[i];
+		ar = pdev->ar;
+		if (!ar || !ath12k_scan_radio_supported(pdev) ||
+		    !ath12k_scan_radio_blanking_supported(pdev))
+			continue;
+
+		mode = ar->ar_extn.scan_blanking_mode;
+		if (mode == ATH12K_SCAN_BLANKING_MODE_INVALID)
+			continue;
+
+		ret = ath12k_wmi_pdev_set_param(ar,
+					      WMI_PDEV_PARAM_SET_SCAN_BLANKING_MODE,
+					      mode, pdev->pdev_id);
+		if (ret)
+			ath12k_warn(ab, "failed to restore scan blanking mode %u on pdev %u: %d\n",
+				    mode, pdev->pdev_id, ret);
+	}
 }
 
 void ath12k_mac_cleanup_unregister_extn(struct ath12k *ar)
@@ -2566,15 +2602,23 @@ EXPORT_SYMBOL(ath12k_mac_op_add_interface_extn);
  * (rtt_vif) that was pre-created at add_interface time is no longer
  * needed — the FW will use the real STA vdev for PASN peer-creates instead.
  * Destroy it now to avoid leaving a stale vdev in the FW.
+ *
+ * The RTT vdev shares the STA MAC and FW rejects duplicate vdev MACs per
+ * SoC, so destroy it on every radio of this SoC, not just this one.
  */
 void ath12k_rtt_vdev_assoc_extn(struct ath12k *ar,
 			   struct ath12k_link_vif *arvif)
 {
+	struct ath12k *ar_iter;
+	int i;
+
 	if (arvif->ahvif->vdev_type != WMI_VDEV_TYPE_STA)
 		return;
 
-	if (ar->ar_extn.rtt_vif)
-		ath12k_destroy_rtt_vdev_extn(ar);
+	for_each_ar(ar->ah, ar_iter, i) {
+		if (ar_iter->ab == ar->ab && ar_iter->ar_extn.rtt_vif)
+			ath12k_destroy_rtt_vdev_extn(ar_iter);
+	}
 }
 EXPORT_SYMBOL(ath12k_rtt_vdev_assoc_extn);
 
@@ -2778,3 +2822,84 @@ void ath12k_boot_kpi_extn(const char *fmt, ...)
 #endif
 }
 EXPORT_SYMBOL(ath12k_boot_kpi_extn);
+
+/**
+ * ath12k_update_fast_xmit_flag_extn() - Disable fast_xmit when special features
+ *                                       are active
+ * @arvif: link vif to evaluate
+ *
+ * Checks whether any of the following proprietary features are enabled on the
+ * given interface or its underlying pdev/radio and disables the fast transmit
+ * path accordingly:
+ *   - dp_stats_mask based: rate_stats, peer_ext_stats, delay_stats,
+ *     jitter_stats, vow_stats
+ *   - Mesh mode (vap_submode check)
+ *   - Non-ethernet encapsulation: Native WiFi or Raw mode
+ *   - Raw mode at group level
+ *   - Smart monitor VAP
+ *   - Scan radio / special VAP
+ *   - VoW debug (carrier_vow_optimization)
+ *   - Multi-group key (max_num_group_keys > 1)
+ *
+ * If ANY feature is active, sets IEEE80211_OFFLOAD_FAST_XMIT_DISABLED
+ * on vif->offload_flags; otherwise clears it.
+ */
+void ath12k_update_fast_xmit_flag_extn(struct ath12k_link_vif *arvif)
+{
+	struct ath12k_vif *ahvif = arvif->ahvif;
+	struct ieee80211_vif *vif = ahvif->vif;
+	struct ath12k *ar = arvif->ar;
+	struct ath12k_pdev_dp *dp_pdev;
+	bool disable = false;
+
+	if (!ar || !vif)
+		return;
+
+	dp_pdev = &ar->dp;
+
+	/* 1. dp_stats_mask: rate_stats, peer_ext_stats, vow_stats,
+	 *    delay_stats, jitter_stats
+	 */
+	if (dp_pdev->dp_stats_mask & (DP_ENABLE_EXT_RX_STATS |
+				      DP_ENABLE_EXT_TX_STATS |
+				      DP_ENABLE_VOW_STATS))
+		disable = true;
+
+	/* 2. Mesh mode */
+	if (ahvif->vap_submode &&
+	    QCA_WLAN_VENDOR_VAP_IS_MESH_MODE(ahvif->vap_submode))
+		disable = true;
+
+	/* 3. Non-ethernet encapsulation (Native WiFi or Raw mode) */
+	if (ahvif->dp_vif.dp_features & (DP_FEATURE_NATIVE_WIFI |
+					  DP_FEATURE_RAW_MODE))
+		disable = true;
+
+	/* 4. Raw mode at group level */
+	if (test_bit(ATH12K_GROUP_FLAG_RAW_MODE, &ar->ab->ag->flags))
+		disable = true;
+
+	/* 5. Smart monitor VAP */
+	if (ath12k_dp_smart_mon_enabled(ar))
+		disable = true;
+
+	/* 6. Scan radio / special VAP */
+	if (ath12k_scan_radio_supported(ar->pdev))
+		disable = true;
+
+	/* 7. VoW debug (carrier_vow_optimization) */
+	if (ath12k_carrier_vow_optimization)
+		disable = true;
+
+	/* 8. Multi-group key (max_num_group_keys > 1) */
+	if (test_bit(WMI_TLV_SERVICE_VDEV_MULTI_GROUP_KEY_SUPPORT,
+		     ar->ab->wmi_ab.svc_map) &&
+	    ATH12K_GROUP_KEYS_NUM_MAX > 1)
+		disable = true;
+
+	/* Apply or clear the flag */
+	if (disable)
+		vif->offload_flags |= IEEE80211_OFFLOAD_FAST_XMIT_DISABLED;
+	else
+		vif->offload_flags &= ~IEEE80211_OFFLOAD_FAST_XMIT_DISABLED;
+}

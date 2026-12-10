@@ -244,11 +244,13 @@ void ath12k_ipa_cc_deinit(struct ath12k_base *ab)
 			dp_hw_grp_wifi8->congstn.ipa_cc_check = NULL;
 	}
 
-	/* Leave ring un-halted on teardown */
-	if (atomic_read(&cc->congested)) {
+	/* Leave ring un-halted on teardown. On PCI remove the BAR is
+	 * already unmapped before dp_deinit, so skip the register access;
+	 * the device is going away anyway.
+	 */
+	if (atomic_xchg(&cc->congested, 0) &&
+	    !test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
 		ath12k_wifi8_hal_tx_ppe2tcl_ring_halt_reset(ab);
-		atomic_set(&cc->congested, 0);
-	}
 
 	ath12k_ipa_info(ab,
 			"IPA CC: deinit congestion=%llu recovery=%llu",

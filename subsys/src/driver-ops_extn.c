@@ -1330,7 +1330,8 @@ static int ieee80211_mesh_station_param_update(struct ieee80211_sub_if_data *sda
 	mesh_caps = link_conf->bss_conf_extn ?
 		    &link_conf->bss_conf_extn->mesh_bss_caps : NULL;
 
-	mode = ieee80211_mesh_intersect_peer_add_mode_bss_mode(mode, mesh_caps);
+	if (sdata->wdev.vap_submode == IEEE80211_EXTN_VAP_SUBMODE_MESH)
+		mode = ieee80211_mesh_intersect_peer_add_mode_bss_mode(mode, mesh_caps);
 
 	band = link_conf->chanreq.oper.chan->band;
 
@@ -1358,10 +1359,16 @@ static int ieee80211_mesh_station_param_update(struct ieee80211_sub_if_data *sda
 			link_conf->link_id;
 
 	/* Do not pass mld_mac at peer-add: all peers start as HE and upgrade
-	 * to EHT/MLD dynamically via beacon ML-IE + WMI peer reassoc.
+	 * to EHT/MLD dynamically via beacon ML-IE + WMI peer reassoc in case
+	 * of MMESH.
 	 * The MLD MAC from the command is stored in peer->mld.mld_mac for
 	 * beacon intersection */
-	station_params->link_sta_params.mld_mac = NULL;
+	if (sdata->wdev.vap_submode == IEEE80211_EXTN_VAP_SUBMODE_MESH)
+		station_params->link_sta_params.mld_mac = NULL;
+	else
+		station_params->link_sta_params.mld_mac =
+			is_zero_ether_addr(mesh_params->peer_mld_mac) ?
+			NULL : mesh_params->peer_mld_mac;
 
 	station_params->link_sta_params.link_mac =
 			mesh_params->peers[0].peer_link_mac;
@@ -2482,8 +2489,8 @@ ieee80211_update_mesh_peer_caps_work(struct wiphy *wiphy, struct wiphy_work *wor
 		/* Mark intersection incomplete so the next beacon retries the
 		 * WMI update rather than being skipped by the checksum gate. */
 		sta->sta.sta_extn.peer_info.intersection_done = false;
-		if (sta->sta.sta_extn.peer_info.mld.upgraded) {
-			sta->sta.sta_extn.peer_info.mld.upgraded = false;
+		if (sta->sta.sta_extn.peer_info.mld.state != MESH_MLD_STATE_NOT_UPGRADED) {
+			sta->sta.sta_extn.peer_info.mld.state = MESH_MLD_STATE_NOT_UPGRADED;
 			sta->sta.sta_extn.peer_info.mld.ml_upgrade_failed = true;
 		}
 		return;
@@ -2545,7 +2552,7 @@ static bool ieee80211_mesh_peer_ml_parse(struct ieee802_11_elems *elems,
 	if (common->len < ETH_ALEN || !is_valid_ether_addr(common->mld_mac_addr))
 		return false;
 
-	if (!mld->upgraded) {
+	if (mld->state == MESH_MLD_STATE_NOT_UPGRADED) {
 		if (!is_zero_ether_addr(mld->mld_mac) &&
 		    !ether_addr_equal(mld->mld_mac, common->mld_mac_addr)) {
 			pr_warn_ratelimited("managed_mesh_dbg ml_parse: MLD MAC mismatch — configured(%pM) beacon(%pM)\n",
@@ -2555,7 +2562,7 @@ static bool ieee80211_mesh_peer_ml_parse(struct ieee802_11_elems *elems,
 		}
 		ether_addr_copy(mld->mld_mac, common->mld_mac_addr);
 	} else {
-		/* After upgrade, verify the MLD MAC has not changed. */
+		/* UPGRADE_PENDING or UPGRADED: verify the MLD MAC has not changed. */
 		if (!ether_addr_equal(mld->mld_mac, common->mld_mac_addr)) {
 			pr_warn_ratelimited("managed_mesh_dbg ml_parse: identity changed after upgrade MLD MAC:(%pM)\n",
 					    mld->mld_mac);
@@ -2850,10 +2857,6 @@ static int ieee80211_mesh_beacon_intersect(struct ieee80211_sub_if_data *sdata,
 		pr_info("managed_mesh_dbg: peer %pM HE caps cleared\n", sta->addr);
 	}
 
-	/* Skip EHT cap processing on non-EHT BSS to avoid sending EHT peer
-	 * assoc to firmware.
-	 * For upgraded peers, EHT IE absence triggers the ML downgrade path
-	 */
 	if (mesh_caps && mesh_caps->eht_cap) {
 		if (elems->eht_cap && elems->eht_cap_len) {
 			struct ieee80211_sta_eht_cap old_eht_cap = link_sta->pub->eht_cap;
@@ -2867,10 +2870,18 @@ static int ieee80211_mesh_beacon_intersect(struct ieee80211_sub_if_data *sdata,
 				pr_info("managed_mesh_dbg: peer %pM EHT caps %s\n", sta->addr,
 					!old_eht_cap.has_eht ? "upgraded" : "updated");
 			}
-		} else if (!peer->mld.upgraded && link_sta->pub->eht_cap.has_eht) {
-			memset(&link_sta->pub->eht_cap, 0, sizeof(link_sta->pub->eht_cap));
-			cap_changed = true;
-			pr_info("managed_mesh_dbg: peer %pM EHT caps cleared\n", sta->addr);
+		} else if (link_sta->pub->eht_cap.has_eht) {
+			/* EHT peer lost EHT caps — disconnect. */
+			peer->cnt_cap_downgrade++;
+			pr_info("managed_mesh_dbg: peer %pM EHT caps lost, disconnecting\n",
+				sta->addr);
+			_rdev = wiphy_to_rdev(wiphy);
+			spin_lock_irqsave(&_rdev->wiphy_work_lock, _flags);
+			if (list_empty(&sta->sta.sta_extn.timeout_wk.entry))
+				list_add_tail(&sta->sta.sta_extn.timeout_wk.entry, &_rdev->wiphy_work_list);
+			spin_unlock_irqrestore(&_rdev->wiphy_work_lock, _flags);
+			queue_work(system_unbound_wq, &_rdev->wiphy_work);
+			return -EUCLEAN;
 		}
 	}
 
@@ -2902,27 +2913,17 @@ static int ieee80211_mesh_beacon_intersect(struct ieee80211_sub_if_data *sdata,
 		ml_valid = ieee80211_mesh_peer_ml_parse(elems, &peer->mld);
 
 		if (ml_valid) {
-			if (!peer->mld.upgraded) {
-				peer->mld.upgraded = true;
+			if (peer->mld.state == MESH_MLD_STATE_NOT_UPGRADED) {
+				peer->mld.state = MESH_MLD_STATE_UPGRADE_PENDING;
 				cap_changed = true;
-				pr_info("managed_mesh_dbg: peer %pM EHT upgrade — MLD MAC %pM\n",
+				pr_info("managed_mesh_dbg: peer %pM EHT upgrade pending — MLD MAC %pM\n",
 					sta->addr, peer->mld.mld_mac);
 			}
-		} else if (peer->mld.upgraded ||
-			   (elems->eht_cap && !elems->ml_basic) ||
-			   (!elems->eht_cap && !is_zero_ether_addr(peer->mld.mld_mac))) {
-			/* Disconnect when:
-			 * - peer was EHT-upgraded but ML-IE is now gone, or
-			 * - peer advertises EHT cap but never had an ML-IE, or
-			 * - peer was added with explicit EHT (MLD MAC seeded) but
-			 *   beacon now shows no EHT cap — downgrade from commanded
-			 *   EHT to HE. */
+		} else if (peer->mld.state != MESH_MLD_STATE_NOT_UPGRADED) {
+			/* ML-upgraded or upgrade-pending peer lost ML-IE — disconnect. */
 			peer->cnt_cap_downgrade++;
-			pr_info("managed_mesh_dbg: peer %pM %s, disconnecting\n",
-				sta->addr,
-				elems->eht_cap ? "EHT cap present but ML-IE absent" :
-				peer->mld.upgraded ? "EHT cap and ML-IE both absent" :
-						     "Peer add command as explicit EHT but beacon has no EHT cap or ML-IE");
+			pr_info("managed_mesh_dbg: peer %pM ML-IE lost, disconnecting\n",
+				sta->addr);
 			_rdev = wiphy_to_rdev(wiphy);
 			spin_lock_irqsave(&_rdev->wiphy_work_lock, _flags);
 			if (list_empty(&sta->sta.sta_extn.timeout_wk.entry))
@@ -2930,9 +2931,8 @@ static int ieee80211_mesh_beacon_intersect(struct ieee80211_sub_if_data *sdata,
 			spin_unlock_irqrestore(&_rdev->wiphy_work_lock, _flags);
 			queue_work(system_unbound_wq, &_rdev->wiphy_work);
 			return -EUCLEAN;
-		} else {
-			/* ML-IE present but invalid (e.g. MLD MAC mismatch) —
-			 * non-fatal; ml_ie_invalid is set, retry next beacon. */
+		} else if (elems->ml_basic) {
+			/* ML-IE present but parse failed — non-fatal, retry. */
 			peer->cap_update_failures++;
 		}
 	}

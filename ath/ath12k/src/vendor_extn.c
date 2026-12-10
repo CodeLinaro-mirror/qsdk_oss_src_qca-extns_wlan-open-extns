@@ -2387,6 +2387,12 @@ static int ath12k_vendor_get_txpower_resolution(struct ath12k_link_vif *arvif, u
 		return -EINVAL;
 
 	ar = arvif->ar;
+	if (test_bit(ATH12K_FLAG_CAC_RUNNING, &ar->dev_flags)) {
+		ath12k_warn(ar->ab,
+			    "CAC in progress. Please try again after completion\n");
+		return -EAGAIN;
+	}
+
 	params.pdev_id = ar->pdev->pdev_id;
 	params.vdev_id = arvif->vdev_id;
 	params.stats_id = WMI_REQUEST_PDEV_STAT;
@@ -2699,6 +2705,9 @@ static int ath12k_vendor_chan144_apply(struct ath12k *ar, u8 enable)
 	if (!chan)
 		return -ENODATA;
 
+	/* Channel 144 restrictions must also survive regulatory reapplication
+	 * and shared-band recomputation, so retain them in orig_flags.
+	 */
 	old_flags = chan->flags;
 	if (!enable) {
 		chan->flags |= IEEE80211_CHAN_DISABLED;
@@ -3902,13 +3911,21 @@ static void ath12k_wsi_bypass_workfn(struct work_struct *work)
 	kfree(w);
 }
 
+static int ath12k_vendor_mgmt_tx_power(struct ath12k_link_vif *arvif,
+				       struct ieee80211_vif *vif,
+				       struct ath12k_wifi_generic_params *params,
+				       u64 *value);
+
 /* Set link-vif level parameters
  * set 'reload' to true to send reload event to userspace */
 static int ath12k_vendor_set_arvif_params(struct ath12k_link_vif *arvif, u32 param,
-                                          u32 value, bool *reload, u32 flags,
-					  void *data, u32 data_len)
+					u32 value, bool *reload,
+					struct ieee80211_vif *vif,
+					struct ath12k_wifi_generic_params *params)
 {
 	struct ath12k *ar = arvif->ar;
+	void *data = params->data;
+	u32 data_len = params->data_len;
 	struct ieee80211_supported_band *sband;
 	const struct ieee80211_sta_he_cap *he_cap;
 	const struct ieee80211_sta_eht_cap *eht_cap;
@@ -3934,6 +3951,8 @@ static int ath12k_vendor_set_arvif_params(struct ath12k_link_vif *arvif, u32 par
 		NL80211_CHAN_WIDTH_20;
 
 	switch (param) {
+	case QCA_WLAN_VENDOR_VDEV_PARAM_MGMT_TX_POWER:
+		return ath12k_vendor_mgmt_tx_power(arvif, vif, params, NULL);
         case QCA_WLAN_VENDOR_VDEV_PARAM_TEST_RELOAD:
                 *reload = true;
                 ret = 0;
@@ -6320,14 +6339,14 @@ static void ath12k_blockdfs_apply_channels(struct ath12k *ar)
 }
 
 /**
- * ath12k_blockdfs_copy_regd - Duplicate a regdomain for blockdfslist mutation
+ * ath12k_vendor_copy_regd - Duplicate a regulatory domain
  * @src:    source regdomain (caller holds the appropriate lock/rcu)
  * @flags:  GFP flags for the allocation
  *
  * Returns a kmemdup'd copy of @src, or NULL on allocation failure.
  */
 static struct ieee80211_regdomain *
-ath12k_blockdfs_copy_regd(const struct ieee80211_regdomain *src, gfp_t flags)
+ath12k_vendor_copy_regd(const struct ieee80211_regdomain *src, gfp_t flags)
 {
 	int regd_len = sizeof(*src) +
 		       src->n_reg_rules * sizeof(struct ieee80211_reg_rule);
@@ -6367,10 +6386,10 @@ static int ath12k_block_dfs_channels(struct ath12k *ar)
 			spin_unlock_bh(&ar->ab->base_lock);
 			return -EINVAL;
 		}
-		regd_copy = ath12k_blockdfs_copy_regd(src_regd, GFP_ATOMIC);
+		regd_copy = ath12k_vendor_copy_regd(src_regd, GFP_ATOMIC);
 		spin_unlock_bh(&ar->ab->base_lock);
 	} else {
-		regd_copy = ath12k_blockdfs_copy_regd(src_regd, GFP_ATOMIC);
+		regd_copy = ath12k_vendor_copy_regd(src_regd, GFP_ATOMIC);
 		rcu_read_unlock();
 	}
 
@@ -6409,7 +6428,7 @@ static int ath12k_unblock_dfs_channels(struct ath12k *ar)
 		spin_unlock_bh(&ar->ab->base_lock);
 		return -EINVAL;
 	}
-	regd_copy = ath12k_blockdfs_copy_regd(src_regd, GFP_ATOMIC);
+	regd_copy = ath12k_vendor_copy_regd(src_regd, GFP_ATOMIC);
 	spin_unlock_bh(&ar->ab->base_lock);
 
 	if (!regd_copy)
@@ -7941,6 +7960,78 @@ static int ath12k_vendor_set_vif_params_extn(struct ieee80211_vif *vif,
 /* Find the link-vif of the wdev with the link id to set params
  * If link id is invalid use the default link
  */
+static int ath12k_vendor_mgmt_tx_power(struct ath12k_link_vif *arvif,
+				       struct ieee80211_vif *vif,
+				       struct ath12k_wifi_generic_params *params,
+				       u64 *value)
+{
+	__le32 payload[2] = {0};
+	u32 subtype;
+	u32 power;
+	bool reload = false;
+	bool is_ap;
+	int ret = 0;
+
+	if (!arvif->ar)
+		return -ENOLINK;
+	lockdep_assert_wiphy(ath12k_ar_to_hw(arvif->ar)->wiphy);
+	is_ap = arvif->ahvif &&
+		arvif->ahvif->vif->type == NL80211_IFTYPE_AP;
+	if (value && !is_ap)
+		return -EOPNOTSUPP;
+	if (!params->data || params->data_len != (value ? sizeof(u32) : sizeof(payload)))
+		return -EINVAL;
+	memcpy(payload, params->data, params->data_len);
+	if (!value) {
+		power = le32_to_cpu(payload[0]);
+		ath12k_dbg(NULL, ATH12K_DBG_CFG,
+			   "vif: %p param: %d value: %d if: %d link: %d\n",
+			   vif, params->value, power,
+			   params->ifindex, params->link_id);
+	}
+	if (!is_ap)
+		return -EOPNOTSUPP;
+	subtype = le32_to_cpu(value ? payload[0] : payload[1]);
+	switch (subtype) {
+	case IEEE80211_STYPE_ASSOC_RESP:
+	case IEEE80211_STYPE_REASSOC_RESP:
+	case IEEE80211_STYPE_PROBE_RESP:
+	case IEEE80211_STYPE_BEACON:
+	case IEEE80211_STYPE_AUTH:
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (value) {
+		*value = subtype == IEEE80211_STYPE_BEACON ?
+			arvif->vap_cfg.bcn_tx_power :
+			arvif->vap_cfg.mgmt_tx_power[subtype >> 4];
+		return 0;
+	}
+	if (power > ATH12K_MGMT_TX_POWER_DEFAULT)
+		return -EINVAL;
+	if (!ret && subtype == IEEE80211_STYPE_BEACON) {
+		u32 beacon_param = QCA_WLAN_VENDOR_VDEV_PARAM_BCN_TX_POWER;
+
+		ret = ath12k_vendor_set_arvif_params(arvif, beacon_param,
+						     power, &reload, vif, params);
+	}
+	if (!ret && subtype != IEEE80211_STYPE_BEACON)
+		arvif->vap_cfg.mgmt_tx_power[subtype >> 4] = power;
+	arvif->vap_cfg.mgmt_tx_power_debug_pending &= ~BIT(subtype >> 4);
+	if (!ret && subtype != IEEE80211_STYPE_BEACON)
+		arvif->vap_cfg.mgmt_tx_power_debug_pending |= BIT(subtype >> 4);
+	ath12k_dbg(arvif->ar->ab, ATH12K_DBG_CFG,
+		   "MGMT-TXPOW CONFIG phy=%s hw_link=%u vdev=%u link=%u subtype=0x%02x power_raw=0x%02x backend=%s status=%d\n",
+		   wiphy_name(ath12k_ar_to_hw(arvif->ar)->wiphy),
+		   (unsigned int)arvif->ar->pdev->hw_link_id,
+		   arvif->vdev_id, (unsigned int)arvif->link_id, subtype,
+		   power, subtype == IEEE80211_STYPE_BEACON ? "beacon-wmi" :
+		   "host-cache",
+		   ret);
+	return ret;
+}
+
 int ath12k_vendor_set_wifi_params_extn(struct wiphy *wiphy,
 				       struct wireless_dev *wdev,
 				       struct ath12k_wifi_generic_params *params)
@@ -7953,7 +8044,7 @@ int ath12k_vendor_set_wifi_params_extn(struct wiphy *wiphy,
         u32 *data;
         u32 param;
         bool reload = false;
-        u32 value;
+	u32 value = 0;
         int ret = -1;
 
         lockdep_assert_wiphy(wiphy);
@@ -7962,13 +8053,17 @@ int ath12k_vendor_set_wifi_params_extn(struct wiphy *wiphy,
 	param = params->value;
 
         vif = wdev_to_ieee80211_vif(wdev);
-        if (!vif || !data)
+	if (!vif)
                 return -EINVAL;
 
-        value = *data;
-	ret = ath12k_vendor_set_vif_params_extn(vif, param, value);
-	if (ret != -EOPNOTSUPP)
-		return ret;
+	if (param != QCA_WLAN_VENDOR_VDEV_PARAM_MGMT_TX_POWER) {
+		if (!data)
+			return -EINVAL;
+		value = *data;
+		ret = ath12k_vendor_set_vif_params_extn(vif, param, value);
+		if (ret != -EOPNOTSUPP)
+			return ret;
+	}
 
         ahvif = ath12k_vif_to_ahvif(vif);
         if (!ahvif)
@@ -7988,13 +8083,14 @@ int ath12k_vendor_set_wifi_params_extn(struct wiphy *wiphy,
         }
         ar = arvif->ar;
 
-	ath12k_dbg(NULL, ATH12K_DBG_CFG,
-                   "vif: %p param: %d value: %d if: %d link: %d\n",
-                   vif, param, value,
-                   params->ifindex, params->link_id);
+	if (param != QCA_WLAN_VENDOR_VDEV_PARAM_MGMT_TX_POWER)
+		ath12k_dbg(NULL, ATH12K_DBG_CFG,
+			   "vif: %p param: %d value: %d if: %d link: %d\n",
+			   vif, param, value,
+			   params->ifindex, params->link_id);
 
-        ret = ath12k_vendor_set_arvif_params(arvif, param, value, &reload, params->flags,
-					     params->data, params->data_len);
+	ret = ath12k_vendor_set_arvif_params(arvif, param, value, &reload,
+					     vif, params);
 
         if (!ret && reload)
                 ath12k_vendor_event_iface_reload_link(wiphy, wdev, params->link_id);
@@ -8821,12 +8917,6 @@ static int ath12k_vendor_set_scan_blanking_mode_extn(
 		return -EINVAL;
 	}
 
-	if (ar->ar_extn.scan_blanking_mode == mode) {
-		ath12k_dbg(ar->ab, ATH12K_DBG_CFG,
-			   "scan_blanking_mode already %u, skip\n", mode);
-		return 0;
-	}
-
 	ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_SET_SCAN_BLANKING_MODE,
 					mode, ar->pdev->pdev_id);
 	if (ret) {
@@ -8849,10 +8939,14 @@ int ath12k_vendor_get_scan_blanking_mode_extn(struct wiphy *wiphy, u64 *value)
 	if (!ar)
 		return -EOPNOTSUPP;
 
-	*value = ar->ar_extn.scan_blanking_mode;
+	if (ar->ar_extn.scan_blanking_mode == ATH12K_SCAN_BLANKING_MODE_INVALID)
+		*value = 0;
+	else
+		*value = ar->ar_extn.scan_blanking_mode;
+
 	ath12k_dbg(ar->ab, ATH12K_DBG_CFG,
 		   "scan_blanking_mode get: mode=%u\n",
-		   ar->ar_extn.scan_blanking_mode);
+		   (u32)*value);
 	return 0;
 }
 
@@ -10969,7 +11063,7 @@ static const u32 ath12k_max_rates[ATH12K_MODE_TABLE_SIZE][ATH12K_MAX_NSS][ATH12K
 /* [33] 11BEA_EHT20, 5G EHT20 */
 {
   { 172100, 177300, 162500, 145300},{ 344200, 354600, 325000, 290660},
-  { 516300, 531900, 487500, 435990},{ 688400, 709200, 650000, 581320},
+  { 516300, 531900, 487500, 435990},{ 688200, 709200, 650000, 581320},
   { 860500, 886500, 812500, 726650},{1032600,1063800, 975000, 871980},
   {1204700,1241100,1137500,1017310},{1376800,1418400,1300000,1162640},
   {1548900,1595700,1462500,1307970},{1721000,1773000,1625000,1453300},
@@ -10980,7 +11074,7 @@ static const u32 ath12k_max_rates[ATH12K_MODE_TABLE_SIZE][ATH12K_MAX_NSS][ATH12K
 /* [34] 11BEG_EHT20, 2.4G EHT20 */
 {
   { 172100, 177300, 162500, 145300},{ 344200, 354600, 325000, 290660},
-  { 516300, 531900, 487500, 435990},{ 688400, 709200, 650000, 581320},
+  { 516300, 531900, 487500, 435990},{ 688200, 709200, 650000, 581320},
   { 860500, 886500, 812500, 726650},{1032600,1063800, 975000, 871980},
   {1204700,1241100,1137500,1017310},{1376800,1418400,1300000,1162640},
   {1548900,1595700,1462500,1307970},{1721000,1773000,1625000,1453300},
@@ -12080,12 +12174,16 @@ static int ath12k_vendor_get_maxrate_vap(struct ath12k_link_vif *arvif,
 
 /* Get link-vif level parameters */
 static int ath12k_vendor_get_arvif_params(struct ath12k_link_vif *arvif,
-                                          u32 param, u64 *value)
+					u32 param, u64 *value,
+					struct ieee80211_vif *vif,
+					struct ath12k_wifi_generic_params *params)
 {
 	struct ath12k *ar = arvif->ar;
         int ret = -1;
 
 	switch (param) {
+	case QCA_WLAN_VENDOR_VDEV_PARAM_MGMT_TX_POWER:
+		return ath12k_vendor_mgmt_tx_power(arvif, vif, params, value);
        case PARAM_RADIO_TXCHAINSOFT:
                 *value = ar->cfg_tx_chainmask;
                 ret = 0;
@@ -12104,6 +12202,29 @@ static int ath12k_vendor_get_arvif_params(struct ath12k_link_vif *arvif,
 		*value = dp_pdev->dp->dp_mon->rxdma_mon_buf_ring.cur_fill_lvl;
 		ath12k_dbg(NULL, ATH12K_DBG_DP_MON,
 			   "rx_mon_fill_lvl: get cur_fill_lvl=%llu\n", *value);
+		ret = 0;
+		break;
+	}
+	case QCA_WLAN_VENDOR_VDEV_PARAM_MON_PHYMODE: {
+		struct ath12k_mac_get_any_chanctx_conf_arg ctx_arg = { .ar = ar };
+		struct cfg80211_chan_def *def;
+
+		if (arvif->ahvif->vif->type != NL80211_IFTYPE_MONITOR)
+			return -EOPNOTSUPP;
+
+		ieee80211_iter_chan_contexts_atomic(ath12k_ar_to_hw(ar),
+						    ath12k_mac_get_any_chanctx_conf_iter,
+						    &ctx_arg);
+		if (!ctx_arg.chanctx_conf)
+			return -ENOTCONN;
+
+		/* Same lookup the monitor vdev start uses */
+		def = &ctx_arg.chanctx_conf->def;
+		*value = ath12k_mac_get_phymode(ar, def->chan->band, def->width);
+		ath12k_dbg(NULL, ATH12K_DBG_CFG,
+			   "mon_phymode: freq %u width %d phymode %s\n",
+			   def->chan->center_freq, def->width,
+			   ath12k_phymode_str(*value));
 		ret = 0;
 		break;
 	}
@@ -14760,7 +14881,7 @@ int ath12k_vendor_get_wifi_params_extn(struct wiphy *wiphy,
 	ath12k_dbg(NULL, ATH12K_DBG_CFG,
 		   "vif: %p param: %d if: %d link: %d\n",
 		   vif, param, params->ifindex, params->link_id);
-	ret = ath12k_vendor_get_arvif_params(arvif, param, value);
+	ret = ath12k_vendor_get_arvif_params(arvif, param, value, vif, params);
 
 	return ret;
 }
@@ -15143,6 +15264,7 @@ static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
 	u8 higher_vhtmcs_supp;
 	u32 he_cap_info_internal;
 	bool qcn_node;
+	bool multi_ap_mesh_node;
 	u16 board_id;
 	bool has_peer_caps;
 	u8 link_id;
@@ -15150,11 +15272,15 @@ static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
 	has_peer_caps = tb[QCA_WLAN_VENDOR_ATTR_CONFIG_VHT_MCS_10_11_PEER_SUPP] ||
 		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_HE_CAP_INFO_INTERNAL] ||
 		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE] ||
-		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_BOARD_ID];
+		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_BOARD_ID] ||
+		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MULTI_AP_MESH_NODE];
 	if (!has_peer_caps)
 		return 0;
 
 	if (!vif)
+		return -EINVAL;
+	if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MULTI_AP_MESH_NODE] &&
+	    vif->type != NL80211_IFTYPE_AP)
 		return -EINVAL;
 
 	if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_PEER_MAC]) {
@@ -15177,6 +15303,9 @@ static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
 		nla_get_u8(tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE]);
 	board_id = tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_BOARD_ID] ?
 		nla_get_u16(tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_BOARD_ID]) : 0;
+	multi_ap_mesh_node =
+		tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MULTI_AP_MESH_NODE] &&
+		nla_get_u8(tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MULTI_AP_MESH_NODE]);
 
 	if (vif->type == NL80211_IFTYPE_AP) {
 		ahvif = ath12k_vif_to_ahvif(vif);
@@ -15192,6 +15321,7 @@ static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
 		entry->higher_vhtmcs_supp = higher_vhtmcs_supp;
 		entry->he_cap_info_internal = he_cap_info_internal;
 		entry->qcn_node = qcn_node;
+		entry->multi_ap_mesh_node = multi_ap_mesh_node;
 		entry->board_id = board_id;
 		INIT_LIST_HEAD(&entry->list);
 
@@ -15202,10 +15332,16 @@ static int ath12k_vendor_set_peer_cap_info_extn(struct ieee80211_vif *vif,
 			if (!ether_addr_equal(peer->peer_addr, peer_addr))
 				continue;
 
-			peer->higher_vhtmcs_supp = higher_vhtmcs_supp;
-			peer->he_cap_info_internal = he_cap_info_internal;
-			peer->qcn_node = qcn_node;
-			peer->board_id = board_id;
+			if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_VHT_MCS_10_11_PEER_SUPP])
+				peer->higher_vhtmcs_supp = higher_vhtmcs_supp;
+			if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_HE_CAP_INFO_INTERNAL])
+				peer->he_cap_info_internal = he_cap_info_internal;
+			if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_NODE])
+				peer->qcn_node = qcn_node;
+			if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_MULTI_AP_MESH_NODE])
+				peer->multi_ap_mesh_node = multi_ap_mesh_node;
+			if (tb[QCA_WLAN_VENDOR_ATTR_CONFIG_QCN_BOARD_ID])
+				peer->board_id = board_id;
 			spin_unlock_bh(
 				&ahvif->ath12k_vif_extn.peer_cap_info_lock);
 			kfree(entry);
@@ -17461,6 +17597,19 @@ static void ath12k_vendor_set_chan_disable_state_extn(
 	if (!chan)
 		return;
 
+	/* Reset CAC readiness only when this channel changes state. Preserve
+	 * radar NOL state and leave all other channels untouched.
+	 */
+	if (!!(chan->flags & IEEE80211_CHAN_DISABLED) != is_disable &&
+	    ath12k_is_chan_dfs_and_not_in_NOL(chan)) {
+		chan->dfs_state = NL80211_DFS_USABLE;
+		chan->dfs_state_entered = jiffies;
+		chan->beacon_found = false;
+	}
+
+	/* Shared-band recomputation honors orig_flags for explicit channel
+	 * restrictions; updating only flags would let the notifier undo them.
+	 */
 	if (is_disable) {
 		chan->flags |= IEEE80211_CHAN_DISABLED;
 		chan->orig_flags |= IEEE80211_CHAN_DISABLED;
@@ -17589,6 +17738,8 @@ ath12k_vendor_disable_opclass_chans_handler_extn(struct wiphy *wiphy,
 						 struct nlattr **tb,
 						 u8 opclass)
 {
+	const struct ieee80211_regdomain *regd;
+	struct ieee80211_regdomain *regd_copy = NULL;
 	u8 num_op = 0;
 	u8 *op_lst = NULL, *chansize = NULL, **chan_lst = NULL;
 	u8 disable = 0;
@@ -17622,6 +17773,21 @@ ath12k_vendor_disable_opclass_chans_handler_extn(struct wiphy *wiphy,
 		return ret_val;
 	}
 
+	/* Copy the RCU-protected domain without sleeping in the read section. */
+	rcu_read_lock();
+	regd = get_wiphy_regdom(wiphy);
+	if (regd)
+		regd_copy = ath12k_vendor_copy_regd(regd, GFP_ATOMIC);
+	rcu_read_unlock();
+	if (!regd) {
+		ret_val = -EINVAL;
+		goto clean;
+	}
+	if (!regd_copy) {
+		ret_val = -ENOMEM;
+		goto clean;
+	}
+
 	for (i = 0; i < user_chan_count; i++) {
 		ret_val = ath12k_vendor_is_valid_opclass_chan_extn(opclass,
 								   user_chan_list[i],
@@ -17646,13 +17812,18 @@ ath12k_vendor_disable_opclass_chans_handler_extn(struct wiphy *wiphy,
 	ath12k_dbg(NULL, ATH12K_DBG_REG,
 		   "opclass %u channels updated count=%zu disable=%u",
 		   opclass, user_chan_count, disable);
-	/* Re-notify current regulatory state so userspace refreshes
-	 * channel list caches through normal REG_CHANGE handling.
+	/* The rules are unchanged, but regulatory_update_wiphy_regd() also
+	 * schedules active-channel legality checks. Notification alone does
+	 * not do that. Install the copy without rebuilding channel tables or
+	 * resetting sibling radios' DFS/CAC state, then notify the update.
 	 */
-	ath12k_vendor_notify_reg_change_extn(wiphy, "REG_PARAMS");
+	regulatory_update_wiphy_regd(wiphy, regd_copy);
+	regd_copy = NULL; /* Ownership transferred to the wiphy. */
+	ath12k_vendor_notify_chan_update(wiphy);
 	ret_val = 0;
 
 clean:
+	kfree(regd_copy);
 	ath12k_free_opclasses_and_channels(num_op, op_lst,
 					   chansize, chan_lst);
 	return ret_val;
@@ -18421,7 +18592,7 @@ static int ath12k_vendor_mesh_peer_dump(struct wiphy *wiphy,
 		peer_entry->key_installed             = (u8)peer_info->key_installed;
 		peer_entry->peer_ucast_cipher         = peer_info->peer_ucast_cipher;
 		peer_entry->peer_akm_suite            = peer_info->peer_akm_suite;
-		peer_entry->mesh_ml_upgraded          = peer_info->mld.upgraded;
+		peer_entry->mesh_ml_upgraded          = (peer_info->mld.state == MESH_MLD_STATE_UPGRADED);
 		peer_entry->ml_ie_invalid             = peer_info->mld.ml_ie_invalid;
 		peer_entry->ml_upgrade_failed         = peer_info->mld.ml_upgrade_failed;
 		peer_entry->cnt_cap_downgrade         = peer_info->cnt_cap_downgrade;
@@ -18786,13 +18957,22 @@ ath12k_cotdma_e2e_config_policy[QCA_WLAN_VENDOR_ATTR_CONFIG_MAX + 1] = {
 };
 EXPORT_SYMBOL(ath12k_cotdma_e2e_config_policy);
 
+/* Resolve the radio and vdev a MAPC vendor command is sent to.
+ * An explicit MLO_LINK_ID selects that link. Otherwise, if @peer_addr names a
+ * known peer, use the link the peer was created on, since the default link of
+ * the vif may be on another radio than the one that owns the peer. Fall back
+ * to the default link when there is no peer or it is not found.
+ */
 static int ath12k_mapc_resolve_ar_arvif(struct wireless_dev *wdev,
-					struct ath12k_vif *ahvif,
-					u8 mlo_link_id,
+					struct ieee80211_vif *vif,
+					const u8 *peer_addr, u8 mlo_link_id,
 					struct ath12k **ar_out,
 					struct ath12k_link_vif **arvif_out)
 {
+	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
 	struct ath12k_link_vif *arvif;
+	struct ath12k_link_sta *arsta;
+	struct ieee80211_sta *sta;
 	struct ath12k *ar;
 
 	if (mlo_link_id != 0xff) {
@@ -18804,7 +18984,25 @@ static int ath12k_mapc_resolve_ar_arvif(struct wireless_dev *wdev,
 			return -ENODEV;
 	} else {
 		arvif = &ahvif->deflink;
-		ar    = arvif->ar;
+
+		if (peer_addr) {
+			rcu_read_lock();
+			sta = ieee80211_find_sta(vif, peer_addr);
+			if (sta) {
+				arsta = &ath12k_sta_to_ahsta(sta)->deflink;
+				if (arsta->arvif && arsta->arvif->ar)
+					arvif = arsta->arvif;
+			}
+			rcu_read_unlock();
+
+			if (arvif != &ahvif->deflink)
+				ath12k_dbg(arvif->ar->ab, ATH12K_DBG_PEER,
+					   "MAPC vendor: peer %pM uses its own link %u radio_idx %u instead of vif deflink\n",
+					   peer_addr, arvif->link_id,
+					   arvif->ar->radio_idx);
+		}
+
+		ar = arvif->ar;
 		if (!ar)
 			return -ENODEV;
 	}
@@ -18858,7 +19056,15 @@ int ath12k_vendor_mapc_peer_params_extn(struct wiphy *wiphy,
 		}
 	}
 
-	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
+	/* Peer MAC is mandatory */
+	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_PEER_MAC]) {
+		ath12k_err(NULL, "MAPC vendor: missing peer MAC\n");
+		return -EINVAL;
+	}
+	ether_addr_copy(peer_addr,
+			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_PEER_MAC]));
+
+	ret = ath12k_mapc_resolve_ar_arvif(wdev, vif, peer_addr,
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
 		return ret;
@@ -18869,14 +19075,6 @@ int ath12k_vendor_mapc_peer_params_extn(struct wiphy *wiphy,
 		ath12k_err(ab, "MAPC vendor: FW Co-TDMA svc bit absent, skipping\n");
 		return -EOPNOTSUPP;
 	}
-
-	/* Peer MAC is mandatory */
-	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_PEER_MAC]) {
-		ath12k_err(NULL, "MAPC vendor: missing peer MAC\n");
-		return -EINVAL;
-	}
-	ether_addr_copy(peer_addr,
-			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_PEER_MAC]));
 
 	if (tb[QCA_WLAN_VENDOR_ATTR_MAPC_Q2Q_APID_TO])
 		q2q_apid_to = nla_get_u16(tb[QCA_WLAN_VENDOR_ATTR_MAPC_Q2Q_APID_TO]);
@@ -18982,7 +19180,14 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 		}
 	}
 
-	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
+	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_PEER_MAC]) {
+		ath12k_err(NULL, "MAPC TXOP policy: missing peer MAC\n");
+		return -EINVAL;
+	}
+	ether_addr_copy(peer_addr,
+			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_PEER_MAC]));
+
+	ret = ath12k_mapc_resolve_ar_arvif(wdev, vif, peer_addr,
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
 		return ret;
@@ -18993,13 +19198,6 @@ ath12k_vendor_mapc_cotdma_txop_policy_extn(struct wiphy *wiphy,
 		ath12k_err(ab, "MAPC TXOP policy: Co-TDMA svc bit absent, skipping\n");
 		return -EOPNOTSUPP;
 	}
-
-	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_PEER_MAC]) {
-		ath12k_err(NULL, "MAPC TXOP policy: missing peer MAC\n");
-		return -EINVAL;
-	}
-	ether_addr_copy(peer_addr,
-			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_PEER_MAC]));
 
 	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_TXOP_POLICY_COTDMA_PARAMS]) {
 		ath12k_err(NULL, "MAPC TXOP policy: missing COTDMA_PARAMS for %pM\n",
@@ -19183,7 +19381,7 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 		return -EINVAL;
 	}
 
-	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
+	ret = ath12k_mapc_resolve_ar_arvif(wdev, vif, NULL,
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
 		return ret;
@@ -19235,6 +19433,19 @@ ath12k_vendor_cotdma_e2e_config_extn(struct wiphy *wiphy,
 			nla_memcpy(entry.bsta_mac,
 				   etb[QCA_WLAN_VENDOR_ATTR_MAPC_COTDMA_E2E_ENTRY_PEER_BACKHAUL_MAC],
 				   ETH_ALEN);
+		}
+
+		/* Each entry names its own neighbor peer, which may sit on another
+		 * radio than the vif's default link: send it to the peer's radio.
+		 */
+		ret = ath12k_mapc_resolve_ar_arvif(wdev, vif, entry.mapc_peer_mac,
+						   mlo_link_id, &ar, &arvif);
+		if (ret)
+			return ret;
+		if (!test_bit(WMI_TLV_SERVICE_UHR_MAX_CTDMA_AP_PEERS_SUPPORT,
+			      ar->ab->wmi_ab.svc_map)) {
+			ath12k_err(ar->ab, "cotdma_e2e: Co-TDMA svc bit absent\n");
+			return -EOPNOTSUPP;
 		}
 
 		/* Build WMI arg and send per-entry */
@@ -19356,7 +19567,14 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 		}
 	}
 
-	ret = ath12k_mapc_resolve_ar_arvif(wdev, ath12k_vif_to_ahvif(vif),
+	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC]) {
+		ath12k_err(NULL, "MAPC GET PARAMS: missing peer MAC\n");
+		return -EINVAL;
+	}
+	ether_addr_copy(peer_addr,
+			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC]));
+
+	ret = ath12k_mapc_resolve_ar_arvif(wdev, vif, peer_addr,
 					   mlo_link_id, &ar, &arvif);
 	if (ret)
 		return ret;
@@ -19367,13 +19585,6 @@ ath12k_vendor_mapc_peer_get_params_extn(struct wiphy *wiphy,
 		ath12k_err(ab, "MAPC GET PARAMS: Co-TDMA svc bit absent\n");
 		return -EOPNOTSUPP;
 	}
-
-	if (!tb[QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC]) {
-		ath12k_err(NULL, "MAPC GET PARAMS: missing peer MAC\n");
-		return -EINVAL;
-	}
-	ether_addr_copy(peer_addr,
-			nla_data(tb[QCA_WLAN_VENDOR_ATTR_MAPC_GET_PARAMS_PEER_MAC]));
 
 	/* Read per-peer cache under data_lock */
 	rcu_read_lock();
